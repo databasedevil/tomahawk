@@ -35,6 +35,9 @@ jobs:
       - name: Test engine
         run: cargo test -p tomahawk-core
 
+      - name: Test TomaCord runtime
+        run: node crates/tomahawk-core/tomacord/test/runtime.test.js
+
       - name: Build installer
         run: npm run tauri build -- --bundles nsis
 

@@ -7,7 +7,7 @@ use crate::monitor::{DiskCache, Monitor, SystemUsage};
 use crate::settings::{DbEngine, Settings, SiteOverride};
 use crate::shims::ShimTargets;
 use crate::sites::Site;
-use crate::{hosts, install, nginx, php, services, shims, tls};
+use crate::{bots, hosts, install, nginx, php, services, shims, tls};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -47,6 +47,10 @@ pub struct Engine {
     ops: Mutex<()>,
     installing: Mutex<HashSet<String>>,
     sink: Arc<dyn EventSink>,
+    /// Running TomaCord bots by id.
+    bots: Mutex<BTreeMap<String, bots::BotProc>>,
+    /// Bots Tomahawk stopped restarting, and why.
+    bot_problems: Mutex<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +116,8 @@ impl Engine {
             desired: Mutex::new(Desired::default()),
             ops: Mutex::new(()),
             installing: Mutex::new(HashSet::new()),
+            bots: Mutex::new(BTreeMap::new()),
+            bot_problems: Mutex::new(BTreeMap::new()),
             sink,
         });
 
@@ -920,6 +926,7 @@ include __DIR__ . '/adminer.php';
                     json!({ "message": format!("Restarted {restarted} PHP worker(s)") }),
                 );
             }
+            e.supervise_bots();
         });
     }
 
@@ -1020,6 +1027,13 @@ include __DIR__ . '/adminer.php';
                 }
             }
         }
+        for (id, b) in &s.bots {
+            if b.auto_start {
+                if let Err(e) = self.bot_start(id) {
+                    errors.push(format!("Bot {id}: {e:#}"));
+                }
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1029,6 +1043,10 @@ include __DIR__ . '/adminer.php';
 
     pub fn stop_all(&self) -> Result<()> {
         let mut errors = Vec::new();
+        let running: Vec<String> = self.bots.lock().unwrap().keys().cloned().collect();
+        for id in running {
+            let _ = self.bot_stop(&id);
+        }
         for id in ["nginx", "postgres", "mariadb", "mysql"] {
             if let Err(e) = self.stop(id) {
                 errors.push(format!("{id}: {e:#}"));
@@ -1146,6 +1164,34 @@ include __DIR__ . '/adminer.php';
                 processes: u.pids.len(),
                 hint: Some(services::db_connection_hint(engine, cfg.port)),
             });
+        }
+
+        // TomaCord bots.
+        {
+            let procs = self.bots.lock().unwrap();
+            for (id, entry) in &settings.bots {
+                let u = procs
+                    .get(id)
+                    .map(|p| monitor.usage_tree(p.child.id()))
+                    .unwrap_or_default();
+                services.push(ServiceStatus {
+                    id: format!("bot:{id}"),
+                    group: "bot",
+                    label: id.clone(),
+                    version: None,
+                    installed: true,
+                    running: procs.contains_key(id),
+                    enabled: entry.auto_start,
+                    ports: vec![],
+                    cpu: u.cpu,
+                    memory: u.memory,
+                    processes: u.pids.len(),
+                    hint: Some(match entry.kind {
+                        bots::BotKind::Tomacord => "TomaCord bot".into(),
+                        bots::BotKind::Project => "Node.js bot project".into(),
+                    }),
+                });
+            }
         }
 
         let me = monitor.usage_of(&[std::process::id()]);
@@ -1306,6 +1352,519 @@ include __DIR__ . '/adminer.php';
         v.sort();
         v
     }
+}
+
+/// A bot as shown in the TomaCord screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct BotInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: bots::BotKind,
+    pub path: PathBuf,
+    pub running: bool,
+    /// stopped, starting, connected, error, no_token
+    pub state: String,
+    pub detail: String,
+    pub has_token: bool,
+    pub auto_start: bool,
+    pub token_env: Option<String>,
+    pub start_command: Option<String>,
+    pub detected_start: Option<String>,
+    pub commands: usize,
+    pub functions: usize,
+}
+
+impl Engine {
+    fn node_dir(&self) -> Result<PathBuf> {
+        self.active_version(ComponentKind::Node)
+            .map(|v| self.layout.component_version_dir(ComponentKind::Node, &v))
+            .ok_or_else(|| anyhow!("install Node.js from Components to run bots"))
+    }
+
+    pub fn bot_entry(&self, id: &str) -> Result<bots::BotEntry> {
+        self.settings
+            .read()
+            .unwrap()
+            .bots
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("bot \"{id}\" not found"))
+    }
+
+    pub fn bots(&self) -> Vec<BotInfo> {
+        let settings = self.settings();
+        let running: HashSet<String> = self.bots.lock().unwrap().keys().cloned().collect();
+        let problems = self.bot_problems.lock().unwrap().clone();
+        settings
+            .bots
+            .iter()
+            .map(|(id, e)| {
+                let manifest = if e.kind == bots::BotKind::Tomacord {
+                    bots::load_manifest(&e.path).ok()
+                } else {
+                    None
+                };
+                let has_token = bots::get_token(&self.layout, id).is_some();
+                let is_running = running.contains(id);
+                let (state, detail) = if !has_token {
+                    (
+                        "no_token".to_string(),
+                        "Add the bot's token to start it".to_string(),
+                    )
+                } else if let Some(p) = problems.get(id) {
+                    ("error".to_string(), p.clone())
+                } else if is_running {
+                    match bots::last_status(&self.layout, id) {
+                        Some((s, d)) if s == "connected" || s == "starting" => (s, d),
+                        Some((s, d)) if s == "error" => (s, d),
+                        _ => ("running".to_string(), String::new()),
+                    }
+                } else {
+                    ("stopped".to_string(), String::new())
+                };
+                BotInfo {
+                    id: id.clone(),
+                    name: manifest
+                        .as_ref()
+                        .map(|m| m.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| id.clone()),
+                    kind: e.kind,
+                    path: e.path.clone(),
+                    running: is_running,
+                    state,
+                    detail,
+                    has_token,
+                    auto_start: e.auto_start,
+                    token_env: e.token_env.clone(),
+                    start_command: e.start_command.clone(),
+                    detected_start: (e.kind == bots::BotKind::Project)
+                        .then(|| bots::detect_start(&e.path).ok())
+                        .flatten(),
+                    commands: manifest.as_ref().map_or(0, |m| m.commands.len()),
+                    functions: manifest.as_ref().map_or(0, |m| m.functions.len()),
+                }
+            })
+            .collect()
+    }
+
+    fn new_bot_id(&self, wanted: &str) -> Result<String> {
+        let taken: HashSet<String> = self.settings.read().unwrap().bots.keys().cloned().collect();
+        bots::unique_id(&self.layout, wanted, &|id| taken.contains(id))
+    }
+
+    fn register_bot(&self, id: &str, entry: bots::BotEntry) -> Result<()> {
+        self.settings
+            .write()
+            .unwrap()
+            .bots
+            .insert(id.to_string(), entry);
+        self.save_settings()?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn bot_create(&self, name: &str) -> Result<String> {
+        let id = self.new_bot_id(name)?;
+        let dir = bots::bots_dir(&self.layout).join(&id);
+        let mut m = bots::Manifest::starter(name.trim());
+        m.validate()?;
+        bots::save_manifest(&dir, &m)?;
+        self.register_bot(
+            &id,
+            bots::BotEntry {
+                path: dir,
+                kind: bots::BotKind::Tomacord,
+                ..Default::default()
+            },
+        )?;
+        Ok(id)
+    }
+
+    /// Register an existing folder in place (a TomaCord bot if it has tomacord.json, else a Node project).
+    pub fn bot_import_folder(&self, path: &Path, name: Option<&str>) -> Result<String> {
+        if !path.is_dir() {
+            bail!("{} is not a folder", path.display());
+        }
+        if self.settings().bots.values().any(|b| b.path == path) {
+            bail!("this folder is already in TomaCord");
+        }
+        let kind = if bots::manifest_path(path).exists() {
+            bots::load_manifest(path).context("tomacord.json is not valid")?;
+            bots::BotKind::Tomacord
+        } else if path.join("package.json").exists() || bots::detect_start(path).is_ok() {
+            bots::BotKind::Project
+        } else {
+            bail!(
+                "this folder doesn't look like a bot (no tomacord.json, package.json or index.js)"
+            );
+        };
+        let fallback = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "bot".into());
+        let id = self.new_bot_id(name.filter(|n| !n.trim().is_empty()).unwrap_or(&fallback))?;
+        let token_env = (kind == bots::BotKind::Project)
+            .then(|| guess_token_env(path))
+            .flatten();
+        self.register_bot(
+            &id,
+            bots::BotEntry {
+                path: path.to_path_buf(),
+                kind,
+                token_env,
+                ..Default::default()
+            },
+        )?;
+        Ok(id)
+    }
+
+    pub fn bot_import_git(
+        &self,
+        url: &str,
+        branch: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<String> {
+        let fallback = url
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or("bot")
+            .to_string();
+        let id = self.new_bot_id(name.filter(|n| !n.trim().is_empty()).unwrap_or(&fallback))?;
+        let dir = bots::bots_dir(&self.layout).join(&id);
+        std::fs::create_dir_all(bots::bots_dir(&self.layout))?;
+        self.git()?
+            .clone(url.trim(), &dir, branch)
+            .context("git clone failed")?;
+        match self.bot_import_folder(&dir, Some(&id)) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                let _ = trash::delete(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn bot_import_file(&self, file: &Path) -> Result<String> {
+        let stem = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "bot".into());
+        let id = self.new_bot_id(&stem)?;
+        let dir = bots::bots_dir(&self.layout).join(&id);
+        let mut m = bots::import_file(file, &dir)?;
+        if let Err(e) = m.validate() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e.context("the imported bot has invalid commands"));
+        }
+        self.register_bot(
+            &id,
+            bots::BotEntry {
+                path: dir,
+                kind: bots::BotKind::Tomacord,
+                ..Default::default()
+            },
+        )?;
+        Ok(id)
+    }
+
+    pub fn bot_export(&self, id: &str, dest: &Path) -> Result<()> {
+        let e = self.bot_entry(id)?;
+        if e.kind != bots::BotKind::Tomacord {
+            bail!("only TomaCord bots can be exported; share project bots with Git");
+        }
+        bots::export(&e.path, dest)
+    }
+
+    /// Remove a bot from TomaCord. Its token is deleted; files are moved to the
+    /// Recycle Bin only for bots stored in Tomahawk's own bots folder.
+    pub fn bot_remove(&self, id: &str, delete_files: bool) -> Result<()> {
+        let e = self.bot_entry(id)?;
+        let _ = self.bot_stop(id);
+        bots::delete_token(&self.layout, id)?;
+        if delete_files && e.path.starts_with(bots::bots_dir(&self.layout)) && e.path.exists() {
+            trash::delete(&e.path).context("moving the bot to the Recycle Bin")?;
+        }
+        self.settings.write().unwrap().bots.remove(id);
+        self.bot_problems.lock().unwrap().remove(id);
+        self.save_settings()?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn bot_update(
+        &self,
+        id: &str,
+        auto_start: bool,
+        token_env: Option<String>,
+        start_command: Option<String>,
+    ) -> Result<()> {
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let token_env = clean(token_env);
+        if let Some(v) = &token_env {
+            if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("environment variable names use letters, digits and _");
+            }
+        }
+        {
+            let mut s = self.settings.write().unwrap();
+            let e = s
+                .bots
+                .get_mut(id)
+                .ok_or_else(|| anyhow!("bot \"{id}\" not found"))?;
+            e.auto_start = auto_start;
+            e.token_env = token_env;
+            e.start_command = clean(start_command);
+        }
+        self.save_settings()?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn bot_manifest(&self, id: &str) -> Result<bots::Manifest> {
+        bots::load_manifest(&self.bot_entry(id)?.path)
+    }
+
+    /// Save commands/functions; restarts the bot if it is running so changes apply.
+    pub fn bot_save_manifest(&self, id: &str, mut m: bots::Manifest) -> Result<bots::Manifest> {
+        let e = self.bot_entry(id)?;
+        m.validate()?;
+        bots::save_manifest(&e.path, &m)?;
+        self.restart_bot_if_running(id)?;
+        self.changed();
+        Ok(m)
+    }
+
+    fn code_file(&self, id: &str, group: &str, name: &str) -> Result<PathBuf> {
+        if !matches!(group, "commands" | "functions") {
+            bail!("unknown code group");
+        }
+        let clean: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if clean.is_empty() || clean != name {
+            bail!("invalid name");
+        }
+        Ok(bots::code_path(&self.bot_entry(id)?.path, group, &clean))
+    }
+
+    pub fn bot_code(&self, id: &str, group: &str, name: &str) -> Result<String> {
+        let p = self.code_file(id, group, name)?;
+        std::fs::read_to_string(&p)
+            .with_context(|| format!("{} doesn't exist yet; save the bot first", p.display()))
+    }
+
+    pub fn bot_save_code(&self, id: &str, group: &str, name: &str, code: &str) -> Result<()> {
+        let p = self.code_file(id, group, name)?;
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(&p, code)?;
+        self.restart_bot_if_running(id)
+    }
+
+    fn restart_bot_if_running(&self, id: &str) -> Result<()> {
+        if self.bots.lock().unwrap().contains_key(id) {
+            self.bot_stop(id)?;
+            self.bot_start(id)?;
+        }
+        Ok(())
+    }
+
+    /// Check the token with Discord, then store it in Windows Credential Manager.
+    pub fn bot_set_token(&self, id: &str, token: &str) -> Result<bots::Identity> {
+        self.bot_entry(id)?;
+        let token = token.trim().trim_start_matches("Bot ").trim();
+        if token.len() < 50 || token.contains(char::is_whitespace) {
+            bail!("that doesn't look like a bot token; copy it from the Developer Portal → Bot → Reset Token");
+        }
+        let identity = bots::identity(token)?;
+        bots::set_token(&self.layout, id, token)?;
+        self.bot_problems.lock().unwrap().remove(id);
+        self.restart_bot_if_running(id)?;
+        self.changed();
+        Ok(identity)
+    }
+
+    pub fn bot_clear_token(&self, id: &str) -> Result<()> {
+        let _ = self.bot_stop(id);
+        bots::delete_token(&self.layout, id)?;
+        self.changed();
+        Ok(())
+    }
+
+    fn token(&self, id: &str) -> Result<String> {
+        bots::get_token(&self.layout, id).ok_or_else(|| anyhow!("add this bot's token first"))
+    }
+
+    pub fn bot_identity(&self, id: &str) -> Result<bots::Identity> {
+        bots::identity(&self.token(id)?)
+    }
+
+    pub fn bot_set_identity(
+        &self,
+        id: &str,
+        username: Option<&str>,
+        avatar: Option<&Path>,
+    ) -> Result<bots::Identity> {
+        let i = bots::set_identity(&self.token(id)?, username, avatar)?;
+        self.changed();
+        Ok(i)
+    }
+
+    pub fn bot_start(&self, id: &str) -> Result<()> {
+        let entry = self.bot_entry(id)?;
+        if self.bots.lock().unwrap().contains_key(id) {
+            return Ok(());
+        }
+        let token = self.token(id)?;
+        let node = self.node_dir()?;
+        self.bot_problems.lock().unwrap().remove(id);
+        let child = bots::spawn(&self.layout, id, &entry, &node, &token)?;
+        let mut procs = self.bots.lock().unwrap();
+        if procs.contains_key(id) {
+            let mut c = child;
+            bots::kill_tree(&mut c);
+        } else {
+            procs.insert(
+                id.to_string(),
+                bots::BotProc {
+                    child,
+                    started: std::time::Instant::now(),
+                    crashes: vec![],
+                },
+            );
+        }
+        drop(procs);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn bot_stop(&self, id: &str) -> Result<()> {
+        let proc = self.bots.lock().unwrap().remove(id);
+        if let Some(mut p) = proc {
+            bots::kill_tree(&mut p.child);
+            bots::log_line(&self.layout, id, "Stopped");
+        }
+        self.changed();
+        Ok(())
+    }
+
+    pub fn bot_restart(&self, id: &str) -> Result<()> {
+        self.bot_stop(id)?;
+        self.bot_start(id)
+    }
+
+    /// Restart bots that exit unexpectedly; give up on configuration errors
+    /// (exit 78) or after 5 crashes in 2 minutes.
+    fn supervise_bots(&self) {
+        let mut exited = Vec::new();
+        {
+            let mut procs = self.bots.lock().unwrap();
+            for (id, p) in procs.iter_mut() {
+                if let Ok(Some(status)) = p.child.try_wait() {
+                    exited.push((id.clone(), status.code(), p.crashes.clone()));
+                }
+            }
+            for (id, _, _) in &exited {
+                procs.remove(id);
+            }
+        }
+        for (id, code, mut crashes) in exited {
+            let reason = if code == Some(bots::EXIT_CONFIG_ERROR) {
+                Some(
+                    bots::last_status(&self.layout, &id)
+                        .map(|(_, d)| d)
+                        .unwrap_or_else(|| "configuration problem".into()),
+                )
+            } else {
+                crashes.retain(|t| t.elapsed() < Duration::from_secs(120));
+                crashes.push(std::time::Instant::now());
+                (crashes.len() >= 5)
+                    .then(|| "crashed 5 times in 2 minutes; see the log".to_string())
+            };
+            if let Some(reason) = reason {
+                bots::log_line(&self.layout, &id, &format!("Not restarting: {reason}"));
+                self.bot_problems
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), reason.clone());
+                self.emit(
+                    "log",
+                    json!({ "message": format!("Bot {id} stopped: {reason}") }),
+                );
+                self.changed();
+                continue;
+            }
+            bots::log_line(
+                &self.layout,
+                &id,
+                &format!(
+                    "Exited ({}); restarting",
+                    code.map(|c| c.to_string()).unwrap_or("signal".into())
+                ),
+            );
+            let restarted = self.bot_entry(&id).and_then(|entry| {
+                let child = bots::spawn(
+                    &self.layout,
+                    &id,
+                    &entry,
+                    &self.node_dir()?,
+                    &self.token(&id)?,
+                )?;
+                self.bots.lock().unwrap().insert(
+                    id.clone(),
+                    bots::BotProc {
+                        child,
+                        started: std::time::Instant::now(),
+                        crashes,
+                    },
+                );
+                Ok(())
+            });
+            if let Err(e) = restarted {
+                self.bot_problems
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), format!("{e:#}"));
+            }
+            self.changed();
+        }
+    }
+}
+
+/// Guess which environment variable a project bot reads its token from.
+fn guess_token_env(dir: &Path) -> Option<String> {
+    let mut text = String::new();
+    for f in [".env.example", ".env.sample", "config.example.json"] {
+        text.push_str(&std::fs::read_to_string(dir.join(f)).unwrap_or_default());
+    }
+    for e in walkdir::WalkDir::new(dir)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "node_modules" && e.file_name() != ".git")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x == "js" || x == "ts" || x == "mjs" || x == "cjs")
+        })
+        .take(200)
+    {
+        text.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+    }
+    [
+        "DISCORD_TOKEN",
+        "BOT_TOKEN",
+        "DISCORD_BOT_TOKEN",
+        "TOKEN",
+        "CLIENT_TOKEN",
+    ]
+    .into_iter()
+    .find(|v| text.contains(&format!("process.env.{v}")) || text.contains(&format!("{v}=")))
+    .filter(|v| *v != "DISCORD_TOKEN") // always set anyway
+    .map(str::to_string)
 }
 
 fn db_from_id(id: &str) -> Option<DbEngine> {

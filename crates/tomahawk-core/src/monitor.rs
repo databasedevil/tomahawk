@@ -102,6 +102,26 @@ impl Monitor {
         u
     }
 
+    /// Usage of a process plus all of its descendants (e.g. `npm start` → node).
+    pub fn usage_tree(&self, root: u32) -> Usage {
+        let mut pids = vec![root];
+        let mut i = 0;
+        while i < pids.len() {
+            let parent = pids[i];
+            for (pid, p) in self.sys.processes() {
+                // On Linux, sysinfo also lists threads; count real processes only.
+                if p.thread_kind().is_none()
+                    && p.parent().map(|x| x.as_u32()) == Some(parent)
+                    && !pids.contains(&pid.as_u32())
+                {
+                    pids.push(pid.as_u32());
+                }
+            }
+            i += 1;
+        }
+        self.usage_of(&pids)
+    }
+
     /// Kill processes under `dir` whose file name starts with `name` (e.g. "php-cgi").
     pub fn kill_named_under(&mut self, dir: &Path, name: &str) -> usize {
         self.last_refresh = None;

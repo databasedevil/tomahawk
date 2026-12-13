@@ -102,6 +102,9 @@ pub struct Settings {
 
     pub sites: BTreeMap<String, SiteOverride>,
 
+    /// TomaCord bots by id.
+    pub bots: BTreeMap<String, crate::bots::BotEntry>,
+
     /// Folder served at /_shared/ on every site (None = `<www>\\_shared` if it exists).
     pub shared_dir: Option<PathBuf>,
     /// Settings format version, for one-time upgrades of older settings files.
@@ -161,6 +164,7 @@ impl Settings {
             ca_trusted: false,
             path_integration: false,
             sites: BTreeMap::new(),
+            bots: BTreeMap::new(),
             shared_dir: None,
             settings_version: SETTINGS_VERSION,
         }

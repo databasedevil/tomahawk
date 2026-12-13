@@ -281,6 +281,148 @@ fn restart_app(app: AppHandle, state: State<'_, AppState>) {
     app.restart();
 }
 
+
+// ------------------------------------------------------------------ TomaCord
+
+#[tauri::command]
+async fn bots(state: State<'_, AppState>) -> CmdResult<Vec<tomahawk_core::engine::BotInfo>> {
+    blocking(&state, |e| Ok(e.bots())).await
+}
+
+#[tauri::command]
+async fn bot_create(state: State<'_, AppState>, name: String) -> CmdResult<String> {
+    blocking(&state, move |e| e.bot_create(&name)).await
+}
+
+#[tauri::command]
+async fn bot_import_folder(state: State<'_, AppState>, path: String, name: Option<String>) -> CmdResult<String> {
+    blocking(&state, move |e| e.bot_import_folder(std::path::Path::new(&path), name.as_deref())).await
+}
+
+#[tauri::command]
+async fn bot_import_git(state: State<'_, AppState>, url: String, branch: Option<String>, name: Option<String>) -> CmdResult<String> {
+    blocking(&state, move |e| e.bot_import_git(&url, branch.as_deref(), name.as_deref())).await
+}
+
+#[tauri::command]
+async fn bot_import_file(state: State<'_, AppState>, path: String) -> CmdResult<String> {
+    blocking(&state, move |e| e.bot_import_file(std::path::Path::new(&path))).await
+}
+
+/// Ask where to save, then export. Returns the saved path (None if cancelled).
+#[tauri::command]
+async fn bot_export(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<Option<String>> {
+    let name = format!("{id}.tomacord");
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog().file().set_file_name(&name).add_filter("TomaCord bot", &["tomacord"]).blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(dest) = picked.map(|p| p.to_string()) else { return Ok(None) };
+    let d2 = dest.clone();
+    blocking(&state, move |e| e.bot_export(&id, std::path::Path::new(&d2))).await?;
+    Ok(Some(dest))
+}
+
+#[tauri::command]
+async fn bot_remove(state: State<'_, AppState>, id: String, delete_files: bool) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_remove(&id, delete_files)).await
+}
+
+#[tauri::command]
+async fn bot_update(
+    state: State<'_, AppState>,
+    id: String,
+    auto_start: bool,
+    token_env: Option<String>,
+    start_command: Option<String>,
+) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_update(&id, auto_start, token_env, start_command)).await
+}
+
+#[tauri::command]
+async fn bot_manifest(state: State<'_, AppState>, id: String) -> CmdResult<tomahawk_core::bots::Manifest> {
+    blocking(&state, move |e| e.bot_manifest(&id)).await
+}
+
+#[tauri::command]
+async fn bot_save_manifest(
+    state: State<'_, AppState>,
+    id: String,
+    manifest: tomahawk_core::bots::Manifest,
+) -> CmdResult<tomahawk_core::bots::Manifest> {
+    blocking(&state, move |e| e.bot_save_manifest(&id, manifest)).await
+}
+
+#[tauri::command]
+async fn bot_code(state: State<'_, AppState>, id: String, group: String, name: String) -> CmdResult<String> {
+    blocking(&state, move |e| e.bot_code(&id, &group, &name)).await
+}
+
+#[tauri::command]
+async fn bot_save_code(state: State<'_, AppState>, id: String, group: String, name: String, code: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_save_code(&id, &group, &name, &code)).await
+}
+
+#[tauri::command]
+async fn bot_set_token(state: State<'_, AppState>, id: String, token: String) -> CmdResult<tomahawk_core::bots::Identity> {
+    blocking(&state, move |e| e.bot_set_token(&id, &token)).await
+}
+
+#[tauri::command]
+async fn bot_clear_token(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_clear_token(&id)).await
+}
+
+#[tauri::command]
+async fn bot_identity(state: State<'_, AppState>, id: String) -> CmdResult<tomahawk_core::bots::Identity> {
+    blocking(&state, move |e| e.bot_identity(&id)).await
+}
+
+#[tauri::command]
+async fn bot_set_identity(
+    state: State<'_, AppState>,
+    id: String,
+    username: Option<String>,
+    avatar_path: Option<String>,
+) -> CmdResult<tomahawk_core::bots::Identity> {
+    blocking(&state, move |e| {
+        e.bot_set_identity(&id, username.as_deref(), avatar_path.as_deref().map(std::path::Path::new))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bot_start(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_start(&id)).await
+}
+
+#[tauri::command]
+async fn bot_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_stop(&id)).await
+}
+
+#[tauri::command]
+async fn bot_restart(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.bot_restart(&id)).await
+}
+
+/// File picker with an optional filter, e.g. ("Images", ["png","jpg"]).
+#[tauri::command]
+async fn pick_file(app: AppHandle, filter_name: Option<String>, extensions: Option<Vec<String>>) -> CmdResult<Option<String>> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut d = app.dialog().file();
+        if let (Some(n), Some(ext)) = (filter_name, extensions) {
+            let ext: Vec<&str> = ext.iter().map(String::as_str).collect();
+            d = d.add_filter(n, &ext);
+        }
+        d.blocking_pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string()))
+}
+
 // ------------------------------------------------------------------ setup
 
 fn root_override_file(app: &AppHandle) -> Option<PathBuf> {
@@ -428,6 +570,26 @@ pub fn run() {
             app_info,
             set_root,
             restart_app,
+            bots,
+            bot_create,
+            bot_import_folder,
+            bot_import_git,
+            bot_import_file,
+            bot_export,
+            bot_remove,
+            bot_update,
+            bot_manifest,
+            bot_save_manifest,
+            bot_code,
+            bot_save_code,
+            bot_set_token,
+            bot_clear_token,
+            bot_identity,
+            bot_set_identity,
+            bot_start,
+            bot_stop,
+            bot_restart,
+            pick_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tomahawk");

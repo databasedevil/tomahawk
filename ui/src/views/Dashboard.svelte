@@ -41,6 +41,12 @@
   const missing = { nginx: "Nginx", php: "PHP", database: "a database" };
 
   function serviceAction(s, what) {
+    if (s.group === "bot") {
+      const bot = s.id.slice(4);
+      const fn = { start: api.botStart, stop: api.botStop, restart: api.botRestart }[what];
+      act(s.id, () => fn(bot), `Bot ${bot} ${what === "stop" ? "stopped" : what === "start" ? "started" : "restarted"}`);
+      return;
+    }
     const id = s.group === "php" ? "nginx" : s.id;
     const fn = { start: api.start, stop: api.stop, restart: api.restart }[what];
     const done = { start: "started", stop: "stopped", restart: "restarted" }[what];

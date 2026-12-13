@@ -21,6 +21,31 @@ downloaded on demand from their official sources.
 | **Command line** | “Open terminal” in any site with its PHP, Node, Composer and Git first on PATH. Optionally adds `php`, `composer`, `node`, `npm` to your user PATH. |
 | **Tray** | Closing the window keeps Tomahawk and your services running in the tray. |
 
+## TomaCord: Discord bots
+
+The **TomaCord** screen creates, imports and runs Discord bots on Tomahawk's Node.js.
+
+- **Create** a bot from a starter (`/ping`, `/hello`, and a welcome function). Each slash command or event
+  function is either a list of **actions** (reply, send to a channel, DM, add/remove a role, react, with
+  embeds and placeholders such as `{user}`, `{server}`, `{option.name}`) or **code**: a JavaScript file edited
+  in Tomahawk that receives the discord.js interaction or event plus `ctx` (`client`, `discord`, `store`,
+  `render`, `log`).
+- **Functions** run on events: a message (optionally only when it contains some text), a member joining or
+  leaving, a reaction, a timer, or startup. Required gateway intents are switched on automatically, and
+  Tomahawk warns when the Developer Portal setting for a privileged intent is off.
+- **Import** an existing bot folder (run in place; Node projects use their `npm start`, `main` or `index.js`),
+  clone one from Git, or open a `.tomacord` file. **Export** a TomaCord bot as a `.tomacord` file to share it.
+  Exports never contain the token.
+- **Identity:** rename the bot, change its avatar, and get its invite link from the Overview tab.
+- **Tokens** are checked with Discord, then stored in Windows Credential Manager (*Tomahawk TomaCord*). Bots
+  receive them in `DISCORD_TOKEN` (plus a variable you name for project bots).
+- **Running:** bots restart automatically if they crash (and stop retrying after 5 crashes in 2 minutes or on a
+  bad token / missing intent), can start with **Start all**, and show CPU and RAM like other services.
+  Output is in `logs\bot-<name>.log`.
+
+TomaCord bots live in `C:\Tomahawk\bots\<name>\` (`tomacord.json`, `commands\`, `functions\`, `data.json`).
+The runtime and discord.js 14 are installed once into `bots\_runtime` the first time a bot starts.
+
 ## Installing
 
 1. Open the repository's **Actions** tab, select the latest successful **Build Windows installer** run, and download the

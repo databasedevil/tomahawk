@@ -9,6 +9,7 @@
   import Databases from "./views/Databases.svelte";
   import Components from "./views/Components.svelte";
   import Logs from "./views/Logs.svelte";
+  import TomaCord from "./views/TomaCord.svelte";
   import SettingsView from "./views/Settings.svelte";
 
   onMount(startPolling);
@@ -17,6 +18,7 @@
     ["dashboard", "Dashboard", "dashboard"],
     ["sites", "Sites", "sites"],
     ["databases", "Databases", "database"],
+    ["tomacord", "TomaCord", "bot"],
     ["components", "Components", "box"],
     ["logs", "Logs", "logs"],
     ["settings", "Settings", "settings"],
@@ -77,6 +79,7 @@
     {:else if app.view === "sites"}<Sites />
     {:else if app.view === "databases"}<Databases />
     {:else if app.view === "components"}<Components />
+    {:else if app.view === "tomacord"}<TomaCord />
     {:else if app.view === "logs"}<Logs />
     {:else if app.view === "settings"}<SettingsView />{/if}
   </main>

@@ -2,6 +2,7 @@
 //!
 //! The desktop app (`src-tauri`) is a thin layer over [`engine::Engine`].
 
+pub mod bots;
 pub mod catalog;
 pub mod engine;
 pub mod git;

@@ -45,7 +45,7 @@ button { font: inherit; color: inherit; }
 .icon-btn:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
 .icon-btn:disabled { opacity: .4; cursor: default; }
 
-input[type="text"], input[type="number"], input:not([type]), select, textarea {
+input[type="text"], input[type="number"], input[type="password"], input:not([type]), select, textarea {
   font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; height: 34px; padding: 0 10px; width: 100%; outline: none; }
 textarea { height: auto; padding: 8px 10px; }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }

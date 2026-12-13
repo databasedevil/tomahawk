@@ -30,6 +30,34 @@ const state = {
     path_integration: true,
     sites: { legacy: { php: "8.2.29", https: null, docroot: null } },
   },
+  bots: [
+    { id: "helper", name: "Helper", kind: "tomacord", path: "C:\\Tomahawk\\bots\\helper", running: true, state: "connected", detail: "Helper#4821",
+      has_token: true, auto_start: true, token_env: null, start_command: null, detected_start: null, commands: 3, functions: 2 },
+    { id: "music-bot", name: "music-bot", kind: "project", path: "D:\\code\\music-bot", running: false, state: "stopped", detail: "",
+      has_token: true, auto_start: false, token_env: "BOT_TOKEN", start_command: null, detected_start: "npm start", commands: 0, functions: 0 },
+    { id: "new-bot", name: "New Bot", kind: "tomacord", path: "C:\\Tomahawk\\bots\\new-bot", running: false, state: "no_token", detail: "Add the bot's token to start it",
+      has_token: false, auto_start: false, token_env: null, start_command: null, detected_start: null, commands: 2, functions: 1 },
+  ],
+  manifest: {
+    format: 1, name: "Helper", description: "Server helper", dev_guild_id: "112233445566778899",
+    presence: { status: "online", activity_type: "Watching", activity_text: "the server" },
+    commands: [
+      { name: "ping", description: "Check that the bot is alive", options: [], mode: "simple", enabled: true,
+        actions: [{ type: "reply", content: "Pong! 🏓", embed: null, ephemeral: false, channel_id: "", role_id: "", target: "", emoji: "" }] },
+      { name: "verify", description: "Give yourself the Verified role", options: [], mode: "simple", enabled: true,
+        actions: [
+          { type: "add_role", content: "", embed: null, ephemeral: false, channel_id: "", role_id: "998877665544332211", target: "", emoji: "" },
+          { type: "reply", content: "You're verified, {user}! ✅", embed: null, ephemeral: true, channel_id: "", role_id: "", target: "", emoji: "" },
+        ] },
+      { name: "roll", description: "Roll some dice", options: [{ name: "sides", description: "Sides on the die", kind: "integer", required: false }], mode: "code", enabled: true, actions: [] },
+    ],
+    functions: [
+      { name: "welcome", event: "member_join", mode: "simple", enabled: true, contains: "", interval_minutes: 0, channel_id: "",
+        actions: [{ type: "send", content: "", embed: { title: "Welcome!", description: "Say hi to {user}, member #{server.members} 🎉", color: "#ff6a3d", footer: "", image_url: "" }, ephemeral: false, channel_id: "", role_id: "", target: "", emoji: "" }] },
+      { name: "gm", event: "message", mode: "simple", enabled: true, contains: "good morning", interval_minutes: 0, channel_id: "",
+        actions: [{ type: "react", content: "", embed: null, ephemeral: false, channel_id: "", role_id: "", target: "", emoji: "☀️" }] },
+    ],
+  },
   sites: [
     site("acme-store", "Laravel", "public", true),
     site("blog", "WordPress", "", true),
@@ -158,6 +186,16 @@ export async function mock(cmd, args) {
     case "log_files": return ["nginx-error.log", "php-8.4.15.log", "postgres.log"];
     case "log_tail": return `2026/12/13 10:02:11 [notice] 4120#2212: signal process started\n2026/12/13 10:02:12 [notice] using inherited sockets\n(demo log: ${args.name})`;
     case "app_info": return { version: "0.1.0", root: "C:\\Tomahawk", rootOverride: null };
+    case "bots": return structuredClone(state.bots);
+    case "bot_manifest": return structuredClone({ ...state.manifest, name: state.bots.find((b) => b.id === args.id)?.name ?? "Bot" });
+    case "bot_save_manifest": state.manifest = args.manifest; await wait(300); return args.manifest;
+    case "bot_code": return "// /roll: Roll some dice\nmodule.exports = async (interaction, ctx) => {\n  const sides = interaction.options.getInteger(\"sides\") ?? 6;\n  const n = 1 + Math.floor(Math.random() * sides);\n  await interaction.reply(`🎲 You rolled **${n}** (d${sides})`);\n};\n";
+    case "bot_identity": return { user_id: "123456789012345678", username: args.id === "helper" ? "Helper" : "Music", avatar_url: null, application_id: "123456789012345678",
+      invite_url: "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot+applications.commands&permissions=268520512",
+      developer_portal_url: "https://discord.com/developers/applications/123456789012345678/bot", intent_message_content: false, intent_members: true, intent_presence: false };
+    case "bot_start": { const b = state.bots.find((x) => x.id === args.id); if (b) { b.running = true; b.state = "connected"; } await wait(400); return null; }
+    case "bot_stop": { const b = state.bots.find((x) => x.id === args.id); if (b) { b.running = false; b.state = "stopped"; } return null; }
+    case "bot_create": { const id = args.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"); state.bots.push({ id, name: args.name, kind: "tomacord", path: "", running: false, state: "no_token", detail: "", has_token: false, auto_start: false, commands: 2, functions: 1 }); return id; }
     case "regenerate": await wait(500); return "Regenerated 5 site configs (4 PHP, 1 static); nginx -t passed and nginx reloaded";
     case "site_setup_commands": return ["composer install", "npm install"];
     case "create_site": {
