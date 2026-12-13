@@ -1,0 +1,131 @@
+<script>
+  import { onMount } from "svelte";
+  import { app, act, toast } from "../lib/store.svelte.js";
+  import { api } from "../lib/api.js";
+  import Icon from "../components/Icon.svelte";
+  import Toggle from "../components/Toggle.svelte";
+
+  let draft = $state(null);
+  let info = $state(null);
+  let gitVersion = $state("");
+  let newRoot = $state("");
+
+  onMount(async () => {
+    draft = structuredClone($state.snapshot(app.settings));
+    info = await api.appInfo();
+    newRoot = info?.root ?? "";
+    gitVersion = await api.gitVersion().catch(() => "not found");
+  });
+
+  const dirty = $derived(draft && JSON.stringify(draft) !== JSON.stringify(app.settings));
+
+  async function save() {
+    await act("settings", () => api.saveSettings($state.snapshot(draft)), "Settings saved");
+    draft = structuredClone($state.snapshot(app.settings));
+  }
+  async function pickWww() {
+    const p = await api.pickFolder();
+    if (p) draft.www_dir = p;
+  }
+  async function pickRoot() {
+    const p = await api.pickFolder();
+    if (p) newRoot = p;
+  }
+  async function applyRoot() {
+    await api.setRoot(newRoot);
+    toast("Tomahawk folder changed. Restarting…", "ok");
+    setTimeout(() => api.restartApp(), 800);
+  }
+</script>
+
+<div class="page">
+  <div class="page-head">
+    <div><h1>Settings</h1><p>Tomahawk {info?.version ?? ""}</p></div>
+    <div class="spacer"></div>
+    {#if dirty}<button class="btn ghost" onclick={() => (draft = structuredClone($state.snapshot(app.settings)))}>Discard</button>{/if}
+    <button class="btn primary" disabled={!dirty || app.busy.settings} onclick={save}>Save changes</button>
+  </div>
+
+  {#if draft}
+    <div class="section-title">Sites</div>
+    <div class="card panel">
+      <div class="set">
+        <div><b>Web root</b><p class="faint">Each sub-folder becomes a site.</p></div>
+        <div class="row ctl"><input bind:value={draft.www_dir} /><button class="btn" onclick={pickWww}><Icon name="folder" size={14} /> Browse</button></div>
+      </div>
+      <div class="set">
+        <div><b>Domain suffix</b><p class="faint">Sites open at <code>name.{draft.tld}</code>. <code>.test</code> is reserved for local use and is the safe choice.</p></div>
+        <div class="row ctl short"><span class="faint">.</span><input bind:value={draft.tld} /></div>
+      </div>
+      <div class="set">
+        <div><b>HTTPS by default</b><p class="faint">New and existing sites use HTTPS unless set otherwise per site. HTTP redirects to HTTPS.</p></div>
+        <Toggle checked={draft.https_default} label="HTTPS by default" onchange={(v) => (draft.https_default = v)} />
+      </div>
+      <div class="set">
+        <div><b>Ports</b><p class="faint">Change these if IIS or another server already uses 80/443.</p></div>
+        <div class="row ctl short">
+          <label class="field">HTTP<input type="number" bind:value={draft.http_port} /></label>
+          <label class="field">HTTPS<input type="number" bind:value={draft.https_port} /></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-title">PHP</div>
+    <div class="card panel">
+      <div class="set">
+        <div><b>Workers per PHP version</b><p class="faint">php-cgi handles one request at a time on Windows, so Tomahawk runs several. Raise this if pages queue up.</p></div>
+        <div class="ctl short"><input type="number" min="1" max="16" bind:value={draft.php_workers} /></div>
+      </div>
+    </div>
+
+    <div class="section-title">System integration</div>
+    <div class="card panel">
+      <div class="set">
+        <div><b>Trusted HTTPS certificates</b><p class="faint">Adds Tomahawk's local certificate authority to your Windows user certificates (one confirmation prompt). Chrome and Edge use it; Firefox may need <code>security.enterprise_roots.enabled</code>.</p></div>
+        {#if app.settings.ca_trusted}<span class="pill ok"><Icon name="check" size={12} /> Trusted</span>
+        {:else}<button class="btn" onclick={() => act("ca", api.trustCa, "Certificate authority trusted")}>Trust certificate</button>{/if}
+      </div>
+      <div class="set">
+        <div><b>Hosts file</b><p class="faint">Site names are added to the Windows hosts file automatically. Updating it shows an administrator prompt.</p></div>
+        {#if app.overview?.hosts_in_sync}<span class="pill ok"><Icon name="check" size={12} /> Up to date</span>
+        {:else}<button class="btn" onclick={() => act("hosts", api.syncHosts, "Hosts file updated")}>Update now</button>{/if}
+      </div>
+      <div class="set">
+        <div><b>Add tools to PATH</b><p class="faint">Makes <code>php</code>, <code>composer</code>, <code>node</code>, <code>npm</code> (and MinGit's <code>git</code>) available in any terminal, using your default versions. Open terminals must be restarted.</p></div>
+        <Toggle checked={draft.path_integration} label="Add tools to PATH" onchange={(v) => (draft.path_integration = v)} />
+      </div>
+      <div class="set">
+        <div><b>Start services when Tomahawk opens</b><p class="faint">Closing the window keeps Tomahawk in the system tray; use the tray menu to quit.</p></div>
+        <Toggle checked={draft.auto_start} label="Start services automatically" onchange={(v) => (draft.auto_start = v)} />
+      </div>
+      <div class="set">
+        <div><b>Git</b><p class="faint">Currently using: <span class="mono">{gitVersion}</span>. Git for Windows is preferred because its Credential Manager handles private repositories.</p></div>
+        <div class="row"><span class="faint small">Prefer installed Git</span><Toggle checked={draft.prefer_system_git} label="Prefer installed Git" onchange={(v) => (draft.prefer_system_git = v)} /></div>
+      </div>
+    </div>
+
+    <div class="section-title">Advanced</div>
+    <div class="card panel">
+      <div class="set">
+        <div><b>In-house download catalog</b><p class="faint">Optional URL of a <code>catalog.json</code> listing your own mirrors. Entries there replace the official sources for those components.</p></div>
+        <div class="ctl"><input placeholder="https://intranet.example/tomahawk/catalog.json" value={draft.catalog_url ?? ""} oninput={(e) => (draft.catalog_url = e.currentTarget.value || null)} /></div>
+      </div>
+      <div class="set">
+        <div><b>Tomahawk folder</b><p class="faint">Where components, data, configs and logs live. Changing it restarts Tomahawk with an empty folder; move files yourself if you want to keep them.</p></div>
+        <div class="row ctl"><input bind:value={newRoot} /><button class="btn" onclick={pickRoot}><Icon name="folder" size={14} /></button>
+          <button class="btn" disabled={!newRoot || newRoot === info?.root} onclick={applyRoot}>Apply</button></div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .panel { padding: 4px 18px; }
+  .set { display: grid; grid-template-columns: 1fr auto; gap: 24px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .set:last-child { border-bottom: none; }
+  .set p { margin: 2px 0 0; font-size: 13px; max-width: 560px; }
+  .ctl { width: 420px; }
+  .ctl.short { width: 220px; }
+  .small { font-size: 12.5px; }
+  .field { display: grid; gap: 3px; font-size: 12px; color: var(--text-3); }
+</style>

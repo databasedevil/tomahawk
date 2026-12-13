@@ -1,0 +1,16 @@
+{
+  "nginx": [
+    { "version": "1.30.9", "channel": "Stable", "url": "https://nginx.org/download/nginx-1.30.9.zip" },
+    { "version": "1.31.11", "channel": "Mainline", "url": "https://nginx.org/download/nginx-1.31.11.zip" }
+  ],
+  "postgres": [
+    { "version": "18.7", "channel": "Latest", "url": "https://sbp.enterprisedb.com/getfile.jsp?fileid=1260824" },
+    { "version": "17.12", "channel": "Supported", "url": "https://sbp.enterprisedb.com/getfile.jsp?fileid=1260827" },
+    { "version": "16.16", "channel": "Supported", "url": "https://sbp.enterprisedb.com/getfile.jsp?fileid=1260830" },
+    { "version": "15.20", "channel": "Supported", "url": "https://sbp.enterprisedb.com/getfile.jsp?fileid=1260833" }
+  ],
+  "mysql": [
+    { "version": "8.4.13", "channel": "LTS", "url": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13-winx64.zip" },
+    { "version": "8.0.46", "channel": "Legacy", "url": "https://cdn.mysql.com/Downloads/MySQL-8.0/mysql-8.0.46-winx64.zip" }
+  ]
+}

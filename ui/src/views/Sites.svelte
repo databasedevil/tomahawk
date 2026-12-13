@@ -1,0 +1,260 @@
+<script>
+  import { onMount } from "svelte";
+  import { app, act, toast } from "../lib/store.svelte.js";
+  import { api } from "../lib/api.js";
+  import { minor } from "../lib/format.js";
+  import Icon from "../components/Icon.svelte";
+  import Toggle from "../components/Toggle.svelte";
+  import Modal from "../components/Modal.svelte";
+
+  let git = $state({}); // site -> status | { error }
+  let filter = $state("");
+  let showNew = $state(false);
+  let newSite = $state({ name: "", gitUrl: "", branch: "" });
+  let editing = $state(null); // site being configured
+  let branches = $state([]);
+  let pulled = $state(null); // { site, commands }
+
+  const phpVersions = $derived(app.components.find((c) => c.kind === "php")?.installed ?? []);
+  const shown = $derived(app.sites.filter((s) => !filter || s.name.includes(filter.toLowerCase()) || s.framework.toLowerCase().includes(filter.toLowerCase())));
+  const gitSites = $derived(app.sites.filter((s) => s.is_git));
+
+  async function loadGit(name) {
+    try {
+      git[name] = await api.gitStatus(name);
+    } catch (e) {
+      git[name] = { error: String(e) };
+    }
+  }
+  onMount(() => gitSites.forEach((s) => loadGit(s.name)));
+
+  async function setPhp(site, version) {
+    const ov = { ...(app.settings.sites[site.name] || {}), php: version || null };
+    await act(`php-${site.name}`, () => api.updateSite(site.name, ov), `${site.domain} now runs PHP ${version ? minor(version) : "default"}`);
+  }
+  async function setHttps(site, on) {
+    const ov = { ...(app.settings.sites[site.name] || {}), https: on };
+    await act(`https-${site.name}`, () => api.updateSite(site.name, ov));
+  }
+  async function pull(site) {
+    const out = await act(`pull-${site.name}`, () => api.gitPull(site.name), (m) => `${site.name}: ${m.split("\n")[0]}`);
+    loadGit(site.name);
+    if (out && !out.startsWith("Already")) {
+      const commands = await api.siteSetupCommands(site.name);
+      if (commands.length) pulled = { site, commands };
+    }
+  }
+  async function pullAll() {
+    const results = await act("pull-all", api.gitPullAll);
+    const failed = results.filter((r) => !r.ok);
+    toast(failed.length ? `${failed.length} of ${results.length} sites could not be pulled:\n${failed.map((f) => `${f.site}: ${f.message}`).join("\n")}` : `Pulled ${results.length} sites`, failed.length ? "error" : "ok", 8000);
+    gitSites.forEach((s) => loadGit(s.name));
+  }
+  async function fetchSite(site) {
+    await act(`pull-${site.name}`, () => api.gitFetch(site.name), `Fetched ${site.name}`);
+    loadGit(site.name);
+  }
+  async function create() {
+    const s = await act("create", () => api.createSite(newSite.name, newSite.gitUrl, newSite.branch), (s) => `Created ${s.domain}`);
+    showNew = false;
+    if (s.is_git) {
+      loadGit(s.name);
+      const commands = await api.siteSetupCommands(s.name);
+      if (commands.length) pulled = { site: s, commands };
+    }
+    newSite = { name: "", gitUrl: "", branch: "" };
+  }
+  async function openSettings(site) {
+    editing = { site, docroot: app.settings.sites[site.name]?.docroot ?? "", branch: git[site.name]?.branch ?? "" };
+    branches = site.is_git ? await api.gitBranches(site.name).catch(() => []) : [];
+  }
+  async function saveSettings() {
+    const { site, docroot, branch } = editing;
+    const ov = { ...(app.settings.sites[site.name] || {}), docroot: docroot.trim() || null };
+    await act(`cfg-${site.name}`, () => api.updateSite(site.name, ov));
+    if (site.is_git && branch && branch !== git[site.name]?.branch) {
+      await act(`cfg-${site.name}`, () => api.gitCheckout(site.name, branch), `${site.name} switched to ${branch}`);
+      loadGit(site.name);
+    }
+    editing = null;
+  }
+  async function remove(site) {
+    if (!confirm(`Move ${site.name} to the Recycle Bin? Its database (if any) is not touched.`)) return;
+    await act(`cfg-${site.name}`, () => api.deleteSite(site.name), `${site.name} moved to the Recycle Bin`);
+    editing = null;
+  }
+</script>
+
+<div class="page">
+  <div class="page-head">
+    <div>
+      <h1>Sites</h1>
+      <p>Every folder in <span class="mono selectable">{app.settings?.www_dir}</span> is a site at <b>folder.{app.settings?.tld}</b>, with pretty links built in.</p>
+    </div>
+    <div class="spacer"></div>
+    {#if gitSites.length > 1}
+      <button class="btn" disabled={app.busy["pull-all"]} onclick={pullAll}><Icon name="pull" size={15} /> Pull all ({gitSites.length})</button>
+    {/if}
+    <button class="btn primary" onclick={() => (showNew = true)}><Icon name="plus" size={15} /> New site</button>
+  </div>
+
+  {#if app.sites.length > 6}
+    <input class="search" placeholder="Filter sites…" bind:value={filter} />
+  {/if}
+
+  {#if !app.sites.length}
+    <div class="card empty">
+      <h3>No sites yet</h3>
+      <p class="muted">Create a blank PHP site, clone a Git repository, or drop a project folder into the web root.</p>
+      <div class="row"><button class="btn primary" onclick={() => (showNew = true)}><Icon name="plus" size={15} /> New site</button>
+        <button class="btn" onclick={() => api.openPath(app.settings.www_dir)}><Icon name="folder" size={15} /> Open web root</button></div>
+    </div>
+  {/if}
+
+  <div class="list">
+    {#each shown as site (site.name)}
+      {@const g = git[site.name]}
+      <div class="card site">
+        <div class="main">
+          <div class="title row">
+            <b>{site.name}</b>
+            <span class="pill">{site.framework}</span>
+            {#if site.https}<span class="pill ok" title="HTTPS"><Icon name="lock" size={11} /> HTTPS</span>{/if}
+          </div>
+          <button class="link" onclick={() => api.openUrl(site.url)}>{site.url} <Icon name="external" size={12} /></button>
+          <span class="faint path mono selectable" title={site.docroot}>{site.docroot}</span>
+        </div>
+
+        <div class="col php">
+          <span class="faint lbl">PHP</span>
+          {#if site.uses_php}
+            <select value={site.php_is_default ? "" : site.php} disabled={!phpVersions.length || app.busy[`php-${site.name}`]}
+              onchange={(e) => setPhp(site, e.currentTarget.value)}>
+              <option value="">Default{app.settings?.php_default ? ` (${minor(app.settings.php_default)})` : ""}</option>
+              {#each phpVersions as v}<option value={v}>PHP {v}</option>{/each}
+            </select>
+          {:else}
+            <span class="faint static">Static site</span>
+          {/if}
+        </div>
+
+        <div class="col https">
+          <span class="faint lbl">HTTPS</span>
+          <Toggle checked={site.https} label="HTTPS for {site.name}" disabled={app.busy[`https-${site.name}`]} onchange={(v) => setHttps(site, v)} />
+        </div>
+
+        <div class="col gitcol">
+          <span class="faint lbl">Git</span>
+          {#if !site.is_git}
+            <span class="faint">Not a repository</span>
+          {:else if !g}
+            <span class="faint">Checking…</span>
+          {:else if g.error}
+            <span class="faint" title={g.error}>Unavailable</span>
+          {:else}
+            <div class="gitline">
+              <span class="row branch"><Icon name="branch" size={13} /> {g.branch ?? "detached"}</span>
+              {#if g.behind}<span class="pill accent">{g.behind} behind</span>{/if}
+              {#if g.ahead}<span class="pill">{g.ahead} ahead</span>{/if}
+              {#if g.changes}<span class="pill warn" title="Uncommitted changes">{g.changes} changed</span>{/if}
+              {#if !g.behind && !g.ahead && !g.changes}<span class="pill ok">up to date</span>{/if}
+            </div>
+            {#if g.last_commit}<span class="faint commit" title={g.last_commit}>{g.last_commit} · {g.last_commit_when}</span>{/if}
+          {/if}
+        </div>
+
+        <div class="actions">
+          {#if site.is_git}
+            <button class="btn sm" disabled={app.busy[`pull-${site.name}`]} onclick={() => pull(site)} title="git pull (fast-forward only)">
+              {#if app.busy[`pull-${site.name}`]}<span class="spin"><Icon name="refresh" size={14} /></span>{:else}<Icon name="pull" size={14} />{/if} Pull
+            </button>
+            <button class="icon-btn" title="Fetch (check for updates)" onclick={() => fetchSite(site)}><Icon name="refresh" size={15} /></button>
+          {/if}
+          <button class="icon-btn" title="Open folder" onclick={() => api.openPath(site.path)}><Icon name="folder" size={16} /></button>
+          <button class="icon-btn" title="Terminal with this site's PHP, Node and Composer" onclick={() => api.openTerminal(site.name).catch((e) => toast(String(e), "error"))}><Icon name="terminal" size={16} /></button>
+          <button class="icon-btn" title="Site settings" onclick={() => openSettings(site)}><Icon name="settings" size={16} /></button>
+        </div>
+      </div>
+    {/each}
+  </div>
+</div>
+
+{#if showNew}
+  <Modal title="New site" onclose={() => (showNew = false)}>
+    <label class="field">Name
+      <input bind:value={newSite.name} placeholder="my-project" />
+      <small>Becomes <b>{(newSite.name || "my-project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}.{app.settings?.tld}</b></small>
+    </label>
+    <label class="field">Git repository <span class="faint">(optional)</span>
+      <input bind:value={newSite.gitUrl} placeholder="https://github.com/acme/project.git" />
+      <small>Leave empty for a blank PHP site. Private repos use your Git credentials (Git Credential Manager or SSH keys).</small>
+    </label>
+    {#if newSite.gitUrl}
+      <label class="field">Branch <span class="faint">(optional)</span><input bind:value={newSite.branch} placeholder="default branch" /></label>
+    {/if}
+    {#snippet footer()}
+      <button class="btn ghost" onclick={() => (showNew = false)}>Cancel</button>
+      <button class="btn primary" disabled={!newSite.name.trim() || app.busy.create} onclick={create}>
+        {#if app.busy.create}<span class="spin"><Icon name="refresh" size={14} /></span> {newSite.gitUrl ? "Cloning…" : "Creating…"}{:else}Create site{/if}
+      </button>
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if editing}
+  <Modal title="{editing.site.name} settings" onclose={() => (editing = null)}>
+    <label class="field">Web root folder
+      <input bind:value={editing.docroot} placeholder={editing.site.docroot_auto ? `auto: ${editing.site.docroot.slice(editing.site.path.length + 1) || "(site folder)"}` : ""} />
+      <small>Sub-folder Nginx serves, e.g. <code>public</code>. Leave empty to detect it automatically.</small>
+    </label>
+    {#if editing.site.is_git && branches.length}
+      <label class="field">Branch
+        <select bind:value={editing.branch}>{#each branches as b}<option value={b}>{b}</option>{/each}</select>
+        <small>Switching branches keeps uncommitted changes when Git can; otherwise it refuses and nothing changes.</small>
+      </label>
+    {/if}
+    {#if git[editing.site.name]?.remote_url}
+      <div class="field"><span class="faint">Remote</span><span class="mono selectable">{git[editing.site.name].remote_url}</span></div>
+    {/if}
+    {#snippet footer()}
+      <button class="btn danger" onclick={() => remove(editing.site)}><Icon name="trash" size={14} /> Move to Recycle Bin</button>
+      <span class="spacer"></span>
+      <button class="btn ghost" onclick={() => (editing = null)}>Cancel</button>
+      <button class="btn primary" onclick={saveSettings}>Save</button>
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if pulled}
+  <Modal title="Finish setting up {pulled.site.name}" onclose={() => (pulled = null)}>
+    <p class="muted" style="margin:0">This project may need these commands after cloning or pulling:</p>
+    <pre class="cmds selectable">{pulled.commands.join("\n")}</pre>
+    {#snippet footer()}
+      <button class="btn ghost" onclick={() => (pulled = null)}>Skip</button>
+      <button class="btn primary" onclick={() => { api.openTerminal(pulled.site.name); pulled = null; }}><Icon name="terminal" size={14} /> Open terminal here</button>
+    {/snippet}
+  </Modal>
+{/if}
+
+<style>
+  .search { max-width: 320px; margin-bottom: 12px; }
+  .empty { padding: 28px; display: grid; gap: 6px; justify-items: start; }
+  .empty h3, .empty p { margin: 0; }
+  .list { display: grid; gap: 8px; }
+  .site { display: grid; grid-template-columns: minmax(220px, 1.4fr) 150px 64px minmax(200px, 1.3fr) 190px; gap: 18px; align-items: center; padding: 14px 14px 14px 18px; }
+  .main { display: grid; gap: 2px; min-width: 0; }
+  .title b { font-size: 15px; }
+  .link { border: none; background: none; padding: 0; color: var(--accent-2); cursor: pointer; display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 13px; }
+  .link:hover { text-decoration: underline; }
+  .path { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .col { display: grid; gap: 5px; align-content: center; min-width: 0; }
+  .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .php select { height: 30px; font-size: 13px; }
+  .static { font-size: 13px; }
+  .gitline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .branch { gap: 4px; font-size: 13px; }
+  .commit { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+  .cmds { margin: 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  .field { display: grid; gap: 4px; }
+</style>
