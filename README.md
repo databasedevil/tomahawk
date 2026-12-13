@@ -90,6 +90,11 @@ To hand-tune a site's Nginx config, add the line `# tomahawk:keep` to its file i
 - **PHP or static:** a site counts as PHP if any `.php` file is in its web root or one folder below. Sites with
   `index.php` route unknown paths to it (front controller). Sites with `index.html` plus scripts such as `api.php`
   serve files directly, with `/about` → `about.html`. Static sites never execute or serve `.php` files.
+- **`.htaccess` is translated** beyond deny rules: `Header set/setifempty/add` (site-wide, or per
+  `<Files>`/`<FilesMatch>` for things like `Cache-Control: no-cache` on the app shell; `setifempty` only when the
+  app didn't send that header, `set` replaces the app's), `php_value`/`php_flag` (sent as `PHP_VALUE`, with a
+  matching upload limit and timeout), `AddType`, `DirectoryIndex` and simple `RewriteRule`s. Lines that can't be
+  translated are listed as comments at the top of the site's config.
 - **`.htaccess` deny rules are translated:** `Require all denied` / `Deny from all` in `X/.htaccess` blocks `/X/`;
   denying `<Files>` / `<FilesMatch>` blocks, `RewriteRule … - [F]` and `RedirectMatch 403/404` become regex blocks.
 - **Default deny list on every site:** the folders `data lib tools jobs tmp sessions config quarantine logs vendor`,
@@ -99,7 +104,7 @@ To hand-tune a site's Nginx config, add the line `# tomahawk:keep` to its file i
 - All deny rules come before the PHP location, match case-insensitively, and return 404.
 - **Shared folder:** if `www\_shared` exists, every site serves it at `/_shared/` (its PHP runs with the default
   PHP), except `/_shared/mirror-data/`. Folders starting with `_` are never sites themselves.
-- **Streaming:** turn on *Stream PHP output* in a site's settings (or add `# tomahawk:stream`) to disable nginx
+- **Streaming:** on automatically when a site's PHP sends `text/event-stream` or `X-Accel-Buffering`; otherwise turn on *Stream PHP output* in a site's settings (or add `# tomahawk:stream`) to disable nginx
   buffering and gzip for its PHP responses. Tomahawk's `php.ini` sets `output_buffering = Off`.
 - **PHP workers:** 8 php-cgi workers per PHP version by default; each restarts after 500 requests.
 

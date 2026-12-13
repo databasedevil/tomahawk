@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "tomahawk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4208,12 +4208,13 @@ dependencies = [
 
 [[package]]
 name = "tomahawk-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "keyring",
  "rcgen",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

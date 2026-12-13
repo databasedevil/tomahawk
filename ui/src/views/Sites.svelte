@@ -223,7 +223,7 @@
     </label>
     {#if editing.site.uses_php}
       <div class="row toggle-row">
-        <div><b>Stream PHP output</b><br /><small class="faint">For chat or live-progress endpoints: replies reach the browser as PHP flushes them instead of all at once.</small></div>
+        <div><b>Stream PHP output</b><br /><small class="faint">For chat or live-progress endpoints: replies reach the browser as PHP flushes them. Turns on by itself when the site's PHP sends text/event-stream.</small></div>
         <span class="spacer"></span>
         <Toggle checked={editing.streaming} label="Stream PHP output" onchange={(v) => (editing.streaming = v)} />
       </div>
