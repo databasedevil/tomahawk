@@ -4,6 +4,22 @@
   import { bytes, pct } from "../lib/format.js";
   import Icon from "../components/Icon.svelte";
   import Sparkline from "../components/Sparkline.svelte";
+  import Modal from "../components/Modal.svelte";
+
+  // Ask once (per browser profile of the app) to trust the local CA, as soon as
+  // the stack is installed. "Later" hides it; the notice below stays available.
+  const PROMPT_KEY = "tomahawk.caPromptDismissed";
+  let caPromptDismissed = $state((() => { try { return localStorage.getItem(PROMPT_KEY) === "1"; } catch { return false; } })());
+  function dismissCaPrompt() {
+    caPromptDismissed = true;
+    try { localStorage.setItem(PROMPT_KEY, "1"); } catch {}
+  }
+  async function trustFromPrompt() {
+    try {
+      await act("ca", api.trustCa, "Certificate trusted. Restart Firefox if it's open; other browsers work right away.");
+      dismissCaPrompt();
+    } catch {}
+  }
 
   const o = $derived(app.overview);
   const services = $derived(o ? o.services.filter((s) => s.installed && (s.group !== "php" || s.enabled || s.running)) : []);
@@ -31,6 +47,19 @@
     act(id, () => fn(id), `${s.group === "php" ? "Web server" : s.label.split(" ·")[0]} ${done}`);
   }
 </script>
+
+{#if o && !o.needs_setup.length && !o.ca_trusted && !caPromptDismissed}
+  <Modal title="Turn on trusted HTTPS" onclose={dismissCaPrompt}>
+    <p class="muted" style="margin:0">Tomahawk serves your sites over HTTPS with a certificate authority created on this computer.
+      Trust it once and every <b>.{app.settings?.tld}</b> site opens without security warnings in Edge, Chrome and Firefox.</p>
+    <p class="faint" style="margin:0;font-size:13px">Windows will ask you to confirm. The certificate is added for your user account only,
+      and its private key never leaves <span class="mono">{o.root}\etc\tls</span>. Firefox picks it up after a restart.</p>
+    {#snippet footer()}
+      <button class="btn ghost" onclick={dismissCaPrompt}>Later</button>
+      <button class="btn primary" disabled={app.busy.ca} onclick={trustFromPrompt}><Icon name="lock" size={14} /> Trust certificate</button>
+    {/snippet}
+  </Modal>
+{/if}
 
 <div class="page">
   <div class="page-head">
