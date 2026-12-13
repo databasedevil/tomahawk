@@ -692,9 +692,9 @@ include __DIR__ . '/adminer.php';
 
     /// Regenerate nginx config, site certificates, the landing page and hosts
     /// entries; reload nginx if it is running.
-    pub fn apply_config(&self) -> Result<()> {
+    pub fn apply_config(&self) -> Result<nginx::WriteStats> {
         let Some(nginx_version) = self.active_version(ComponentKind::Nginx) else {
-            return Ok(()); // nothing to configure yet
+            return Ok(nginx::WriteStats::default()); // nothing to configure yet
         };
         let settings = self.settings();
         let sites = self.sites();
@@ -721,7 +721,7 @@ include __DIR__ . '/adminer.php';
         if sites.iter().any(|s| s.https) || settings.https_default {
             tls::ensure_ca(&self.layout)?;
         }
-        nginx::write_all(&nginx::NginxInput {
+        let stats = nginx::write_all(&nginx::NginxInput {
             layout: &self.layout,
             settings: &settings,
             nginx_dir: &nginx_dir,
@@ -741,7 +741,7 @@ include __DIR__ . '/adminer.php';
         if self.nginx_running() {
             services::nginx_reload(&self.layout, &nginx_dir)?;
         }
-        Ok(())
+        Ok(stats)
     }
 
     /// Rewrite every generated config, check it with `nginx -t`, and reload
