@@ -114,8 +114,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             # A release with this tag already exists there (e.g. made by hand): replace its files.
             gh release upload $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Uploading to the existing release failed." }
             gh release edit $tag --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "Updating the existing release failed." }
           } else {
             gh release create $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "Creating the release failed." }
           }
-          $global:LASTEXITCODE = 0
