@@ -14,6 +14,43 @@
   let editing = $state(null); // site being configured
   let branches = $state([]);
   let pulled = $state(null); // { site, commands }
+  let errors = $state({}); // site -> PHP errors today
+  let logView = $state(null); // { site, kind, text }
+  let db = $state(null); // credentials of the site being edited
+  let dbEngine = $state("postgres");
+  let showPass = $state(false);
+  let dropAsk = $state("");
+  let dropOpen = $state(false);
+
+  async function loadErrors() {
+    errors = await api.siteErrorCounts().catch(() => ({}));
+  }
+  async function openLogs(site, kind = "php") {
+    logView = { site, kind, text: "Loading…" };
+    await loadLog();
+  }
+  async function loadLog() {
+    if (!logView) return;
+    const text = await api.siteLog(logView.site.name, logView.kind, 400).catch((e) => String(e));
+    logView.text = text || (logView.kind === "php" ? "No PHP errors logged." : "Nothing logged yet.");
+  }
+  async function copy(text, what) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${what} copied`, "ok", 2000);
+    } catch {
+      toast("Couldn't copy to the clipboard", "error");
+    }
+  }
+  async function createDb() {
+    db = await act("db", () => api.siteDbCreate(editing.site.name, dbEngine), (c) => `Database ${c.name} created`);
+    showPass = true;
+  }
+  async function dropDb() {
+    await act("db", () => api.siteDbDrop(editing.site.name), "Database deleted");
+    db = null;
+    dropOpen = false;
+  }
 
   const phpVersions = $derived(app.components.find((c) => c.kind === "php")?.installed ?? []);
   const shown = $derived(app.sites.filter((s) => !filter || s.name.includes(filter.toLowerCase()) || s.framework.toLowerCase().includes(filter.toLowerCase())));
@@ -26,7 +63,12 @@
       git[name] = { error: String(e) };
     }
   }
-  onMount(() => gitSites.forEach((s) => loadGit(s.name)));
+  onMount(() => {
+    gitSites.forEach((s) => loadGit(s.name));
+    loadErrors();
+    const t = setInterval(loadErrors, 15000);
+    return () => clearInterval(t);
+  });
 
   async function setPhp(site, version) {
     const ov = { ...(app.settings.sites[site.name] || {}), php: version || null };
@@ -78,6 +120,10 @@
       allow: (ov.allow_dirs || []).join(", "),
     };
     branches = site.is_git ? await api.gitBranches(site.name).catch(() => []) : [];
+    db = await api.siteDb(site.name).catch(() => null);
+    showPass = false;
+    dropOpen = false;
+    dbEngine = app.settings.primary_db || "postgres";
   }
   async function saveSettings() {
     const { site, docroot, branch, streaming, allow } = editing;
@@ -137,6 +183,7 @@
           <div class="title row">
             <b>{site.name}</b>
             {#if site.parked}<span class="pill warn">Parked</span>{:else}<span class="pill">{site.framework}</span>{/if}
+            {#if errors[site.name]}<button class="pill err" title="PHP fatal errors today" onclick={() => openLogs(site, "php")}>{errors[site.name]} PHP error{errors[site.name] === 1 ? "" : "s"} today</button>{/if}
             {#if site.https}<span class="pill ok" title="HTTPS"><Icon name="lock" size={11} /> HTTPS</span>{/if}
           </div>
           <button class="link" onclick={() => api.openUrl(site.url)}>{site.url} <Icon name="external" size={12} /></button>
@@ -191,6 +238,7 @@
           <button class="icon-btn park" class:on={site.parked} disabled={app.busy[`park-${site.name}`]}
             title={site.parked ? "Unpark: serve this site again" : "Park: serve nothing and run no code"} onclick={() => setParked(site, !site.parked)}>
             <Icon name={site.parked ? "play" : "stop"} size={15} /></button>
+          <button class="icon-btn" title="Logs: PHP errors, server errors and requests" onclick={() => openLogs(site)}><Icon name="logs" size={16} /></button>
           <button class="icon-btn" title="Open folder" onclick={() => api.openPath(site.path)}><Icon name="folder" size={16} /></button>
           <button class="icon-btn" title="Terminal with this site's PHP, Node and Composer" onclick={() => api.openTerminal(site.name).catch((e) => toast(String(e), "error"))}><Icon name="terminal" size={16} /></button>
           <button class="icon-btn" title="Site settings" onclick={() => openSettings(site)}><Icon name="settings" size={16} /></button>
@@ -237,7 +285,7 @@
     {/if}
     <label class="field">Allowed folders <span class="faint">(optional)</span>
       <input bind:value={editing.allow} placeholder="e.g. tools, data" />
-      <small>Folders blocked by default: data, lib, tools, jobs, tmp, sessions, config, quarantine, logs, vendor. List any this site really serves files from. Rules from the site's .htaccess files still apply.</small>
+      <small>Blocked by default: the folders data, lib, tools, jobs, tmp, sessions, config, quarantine, logs and vendor, and scripts whose name starts with _ (like _test.php). List any folder this site really serves files from, or <code>_</code> to allow underscore scripts. Rules from the site's .htaccess files still apply.</small>
     </label>
     {#if editing.site.is_git && branches.length}
       <label class="field">Branch
@@ -245,6 +293,46 @@
         <small>Switching branches keeps uncommitted changes when Git can; otherwise it refuses and nothing changes.</small>
       </label>
     {/if}
+    <div class="dbbox">
+      <b>Database</b>
+      {#if db}
+        <div class="creds selectable">
+          <span class="faint">Engine</span><span>{({ postgres: "PostgreSQL", mariadb: "MariaDB", mysql: "MySQL" })[db.engine]} · {db.host}:{db.port}</span>
+          <span class="faint">Database</span><span class="mono">{db.name}</span>
+          <span class="faint">User</span><span class="mono">{db.user}</span>
+          <span class="faint">Password</span>
+          <span class="row pw">{#if db.password}<span class="mono">{showPass ? db.password : "••••••••••••"}</span>
+              <button class="btn sm ghost" onclick={() => (showPass = !showPass)}>{showPass ? "Hide" : "Show"}</button>
+              <button class="btn sm ghost" onclick={() => copy(db.password, "Password")}>Copy</button>{:else}<span class="faint">not stored on this computer</span>{/if}</span>
+          <span class="faint">PDO</span><span class="row pw"><span class="mono dsn">{db.dsn}</span><button class="btn sm ghost" onclick={() => copy(db.dsn, "Connection string")}>Copy</button></span>
+        </div>
+        <div class="row">
+          {#if db.adminer_url}<button class="btn sm" onclick={() => api.openUrl(db.adminer_url)}><Icon name="external" size={13} /> Open in Adminer</button>{/if}
+          <span class="spacer"></span>
+          {#if !dropOpen}
+            <button class="btn sm danger" onclick={() => { dropOpen = true; dropAsk = ""; }}><Icon name="trash" size={13} /> Delete database</button>
+          {/if}
+        </div>
+        {#if dropOpen}
+          <div class="dropask">
+            <small>This permanently deletes <b>{db.name}</b> and everything in it. Type the name to confirm.</small>
+            <div class="row"><input bind:value={dropAsk} placeholder={db.name} />
+              <button class="btn sm danger" disabled={dropAsk.trim() !== db.name || app.busy.db} onclick={dropDb}>Delete</button>
+              <button class="btn sm ghost" onclick={() => (dropOpen = false)}>Cancel</button></div>
+          </div>
+        {/if}
+      {:else}
+        <small class="faint">Give this site its own database and user instead of sharing one. The password is kept in Windows Credential Manager.</small>
+        <div class="row">
+          <select bind:value={dbEngine} class="dbsel">
+            {#each [["postgres", "PostgreSQL"], ["mariadb", "MariaDB"], ["mysql", "MySQL"]] as [id, label]}
+              {#if app.components.find((c) => c.kind === id)?.installed.length}<option value={id}>{label}</option>{/if}
+            {/each}
+          </select>
+          <button class="btn sm primary" disabled={app.busy.db} onclick={createDb}>{app.busy.db ? "Creating…" : "Create database"}</button>
+        </div>
+      {/if}
+    </div>
     {#if git[editing.site.name]?.remote_url}
       <div class="field"><span class="faint">Remote</span><span class="mono selectable">{git[editing.site.name].remote_url}</span></div>
     {/if}
@@ -254,6 +342,21 @@
       <button class="btn ghost" onclick={() => (editing = null)}>Cancel</button>
       <button class="btn primary" onclick={saveSettings}>Save</button>
     {/snippet}
+  </Modal>
+{/if}
+
+{#if logView}
+  <Modal title="{logView.site.name} logs" onclose={() => (logView = null)} width={860}>
+    <div class="row">
+      <div class="seg">
+        {#each [["php", "PHP errors"], ["error", "Server errors"], ["access", "Requests"]] as [k, label]}
+          <button class:active={logView.kind === k} onclick={() => { logView.kind = k; loadLog(); }}>{label}</button>
+        {/each}
+      </div>
+      <span class="spacer"></span>
+      <button class="btn sm" onclick={loadLog}><Icon name="refresh" size={13} /> Refresh</button>
+    </div>
+    <pre class="logpre selectable">{logView.text}</pre>
   </Modal>
 {/if}
 
@@ -273,11 +376,12 @@
   .empty { padding: 28px; display: grid; gap: 6px; justify-items: start; }
   .empty h3, .empty p { margin: 0; }
   .list { display: grid; gap: 8px; }
-  .site { display: grid; grid-template-columns: minmax(220px, 1.4fr) 150px 64px minmax(200px, 1.3fr) 190px; gap: 18px; align-items: center; padding: 14px 14px 14px 18px; }
+  .site { display: grid; grid-template-columns: minmax(230px, 1.5fr) 140px 56px minmax(170px, 1.1fr) 256px; gap: 14px; align-items: center; padding: 14px 14px 14px 18px; }
   .main { display: grid; gap: 2px; min-width: 0; }
   .site.parked { opacity: .62; border-style: dashed; }
   .site.parked:hover { opacity: 1; }
   .park.on { color: var(--ok); }
+  .title { flex-wrap: wrap; gap: 6px; }
   .title b { font-size: 15px; }
   .link { border: none; background: none; padding: 0; color: var(--accent-2); cursor: pointer; display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 13px; }
   .link:hover { text-decoration: underline; }
@@ -286,11 +390,22 @@
   .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .php select { height: 30px; font-size: 13px; }
   .static { font-size: 13px; }
-  .gitline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .gitline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
   .branch { gap: 4px; font-size: 13px; }
   .commit { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
   .cmds { margin: 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
   .field { display: grid; gap: 4px; }
   .toggle-row { gap: 16px; font-size: 13px; }
+  .pill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); background: color-mix(in srgb, var(--err) 10%, transparent); cursor: pointer; }
+  .dbbox { display: grid; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); }
+  .creds { display: grid; grid-template-columns: 90px 1fr; gap: 6px 10px; font-size: 13px; align-items: center; }
+  .pw { gap: 4px; min-width: 0; }
+  .dsn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dbsel { width: 160px; height: 30px; }
+  .dropask { display: grid; gap: 6px; }
+  .seg { display: inline-flex; padding: 3px; gap: 3px; border-radius: 9px; background: var(--bg); border: 1px solid var(--line); }
+  .seg button { border: none; background: none; color: var(--text-2); padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .seg button.active { background: var(--bg-3); color: var(--text); }
+  .logpre { margin: 0; height: 52vh; overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); white-space: pre-wrap; word-break: break-all; font-size: 12px; color: var(--text-2); }
 </style>

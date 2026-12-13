@@ -48,8 +48,20 @@ pub struct NginxInput<'a> {
     pub tools: Vec<ToolSite>,
 }
 
-pub fn upstream_name(version: &str) -> String {
-    format!("php_{}", version.replace(['.', '-'], "_"))
+/// nginx upstream for a pool key ("8.6.0" or "8.6.0@e666").
+pub fn upstream_name(key: &str) -> String {
+    format!(
+        "php_{}",
+        key.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    )
+}
+
+/// Per-site log files: `logs\sites\<domain>.{access,error,php}.log`.
+pub fn site_log(layout: &Layout, domain: &str, kind: &str) -> PathBuf {
+    layout
+        .logs()
+        .join("sites")
+        .join(format!("{domain}.{kind}.log"))
 }
 
 pub fn main_conf_path(layout: &Layout) -> PathBuf {
@@ -60,6 +72,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
     let mut stats = WriteStats::default();
     let layout = input.layout;
     std::fs::create_dir_all(layout.nginx_sites())?;
+    std::fs::create_dir_all(layout.logs().join("sites"))?;
     // Translate every site's .htaccess first: AddType lines feed the shared MIME table.
     let rules: Vec<SiteRules> = input
         .sites
@@ -134,11 +147,15 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
             stats.written += 1;
             continue;
         }
-        let upstream = site
-            .php
-            .as_deref()
-            .filter(|v| input.php_pools.contains_key(*v))
-            .map(upstream_name);
+        // A site with its own pool (its .htaccess sets PHP options) uses that; others share.
+        let upstream = site.php.as_deref().and_then(|v| {
+            let own = format!("{v}@{}", site.name);
+            if input.php_pools.contains_key(&own) {
+                Some(upstream_name(&own))
+            } else {
+                input.php_pools.contains_key(v).then(|| upstream_name(v))
+            }
+        });
         let tls = if site.https {
             Some(crate::tls::ensure_site_cert(layout, &site.domain)?)
         } else {
@@ -162,6 +179,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
                     .as_deref()
                     .map(|d| (d, default_upstream.as_deref())),
                 markers: read_markers(&previous),
+                logs: Some(layout),
             },
         );
         std::fs::write(path, conf)?;
@@ -190,6 +208,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
                 streaming: false,
                 shared: None,
                 markers: vec![],
+                logs: Some(layout),
             },
         );
         std::fs::write(
@@ -267,7 +286,8 @@ fn main_conf(input: &NginxInput) -> String {
 }
 
 /// Folders denied on every site unless opted out with `# tomahawk:allow <dir>`
-/// (or the site's "allowed folders" setting).
+/// (or the site's "allowed folders" setting). `_*.php` scripts are denied too;
+/// opt out with `# tomahawk:allow _`.
 pub const DEFAULT_DENY_DIRS: &[&str] = &[
     "data",
     "lib",
@@ -303,6 +323,8 @@ pub struct SiteSpec<'a> {
     pub shared: Option<(&'a Path, Option<&'a str>)>,
     /// Hand-written marker lines carried over from the previous file.
     pub markers: Vec<String>,
+    /// Write per-site logs under this layout's logs\sites folder.
+    pub logs: Option<&'a Layout>,
 }
 
 /// Marker lines a user added to a generated file, so regenerating keeps them.
@@ -416,6 +438,19 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
     let _ = writeln!(c, "    index {index};");
     let _ = writeln!(c, "    charset utf-8;");
     let (body_limit, php_timeout) = php_limits(s, rules);
+    let php_log = site.logs.map(|l| slash(&site_log(l, domain, "php")));
+    if let Some(l) = site.logs {
+        let _ = writeln!(
+            c,
+            "    access_log \"{}\";",
+            slash(&site_log(l, domain, "access"))
+        );
+        let _ = writeln!(
+            c,
+            "    error_log \"{}\" warn;",
+            slash(&site_log(l, domain, "error"))
+        );
+    }
     if let Some(limit) = &body_limit {
         let _ = writeln!(c, "    client_max_body_size {limit};");
     }
@@ -485,6 +520,13 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
             );
         }
         let _ = writeln!(c, "    location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
+        if !allow.iter().any(|a| a == "_") {
+            // Underscore scripts (_debug.php, _test.php …) are usually one-off tools.
+            let _ = writeln!(
+                c,
+                "    location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
+            );
+        }
         let _ = writeln!(c, "    location ~* /(composer\\.(json|lock)|package(-lock)?\\.json)$ {{ deny all; return 404; }}");
     }
 
@@ -527,6 +569,10 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
         let _ = writeln!(c, "        alias \"{alias}\";");
         let _ = writeln!(c, "        location ~ /\\. {{ deny all; return 404; }}");
         let _ = writeln!(c, "        location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
+        let _ = writeln!(
+            c,
+            "        location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
+        );
         match up {
             Some(up) => {
                 let _ = writeln!(c, "        location ~* \\.php$ {{");
@@ -539,6 +585,13 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
                     c,
                     "            fastcgi_param SCRIPT_FILENAME $request_filename;"
                 );
+                if let Some(log) = &php_log {
+                    let _ = writeln!(
+                        c,
+                        "            fastcgi_param PHP_VALUE {};",
+                        nginx_quote(&format!("error_log={log}"))
+                    );
+                }
                 let _ = writeln!(c, "            fastcgi_pass {up};");
                 let _ = writeln!(c, "            fastcgi_read_timeout 300;");
                 let _ = writeln!(c, "        }}");
@@ -579,11 +632,15 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
             let _ = writeln!(c, "        fastcgi_index index.php;");
             let _ = writeln!(c, "        fastcgi_pass {up};");
             let _ = writeln!(c, "        fastcgi_read_timeout {php_timeout};");
-            if let Some(v) = php_value_param(&rules.php_values) {
-                let _ = writeln!(c, "        fastcgi_param PHP_VALUE {v};");
-            }
-            if let Some(v) = php_value_param(&rules.php_admin_values) {
-                let _ = writeln!(c, "        fastcgi_param PHP_ADMIN_VALUE {v};");
+            // .htaccess php_value options are applied by the site's own PHP workers (see
+            // Engine::compute_pool_plan), never through PHP_VALUE, so they can't leak. Only the
+            // per-site error log goes here; every site sets it, so it never carries over.
+            if let Some(log) = &php_log {
+                let _ = writeln!(
+                    c,
+                    "        fastcgi_param PHP_VALUE {};",
+                    nginx_quote(&format!("error_log={log}"))
+                );
             }
             // "Header set" replaces what the app sent, as in Apache.
             for h in rules.headers.iter().filter(|h| h.replace) {
@@ -636,24 +693,6 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
 
 fn header_line(h: &Header) -> String {
     format!("add_header {} {} always;", h.name, nginx_quote(&h.value))
-}
-
-/// `fastcgi_param PHP_VALUE` text: settings separated by newlines (nginx turns `\n` into one).
-fn php_value_param(values: &[(String, String)]) -> Option<String> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut seen = std::collections::HashMap::new();
-    for (k, v) in values {
-        seen.insert(k.to_ascii_lowercase(), (k.clone(), v.clone()));
-    }
-    let mut pairs: Vec<(String, String)> = seen.into_values().collect();
-    pairs.sort();
-    let body: Vec<String> = pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={}", v.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
-    Some(format!("\"{}\"", body.join("\\n")))
 }
 
 /// PHP size like "512M" in bytes.
@@ -858,6 +897,7 @@ mod tests {
             streaming: false,
             shared: None,
             markers: vec![],
+            logs: None,
         }
     }
 
@@ -988,6 +1028,28 @@ mod tests {
         assert!(!c.contains("root ") && !c.contains("fastcgi") && !c.contains("rewrite"));
         assert_eq!(c.matches("return 503").count(), 2);
         assert!(c.contains("listen 443 ssl;"));
+    }
+
+    #[test]
+    fn underscore_scripts_denied_unless_allowed() {
+        let s = Settings::defaults_for(Path::new("/t"));
+        let mut sp = spec("a.test", Path::new("/w/a"));
+        sp.shared = Some((Path::new("/w/_shared"), Some("php_8_6_0")));
+        let c = site_conf(&s, &sp);
+        assert_eq!(
+            c.matches("location ~* /_[^/]*\\.php$").count(),
+            2,
+            "site + shared folder"
+        );
+        assert!(c.find("/_[^/]*\\.php$").unwrap() < c.find("location ~* \\.php(/|$) {").unwrap());
+        sp.allow_dirs = vec!["_".into()];
+        assert_eq!(
+            site_conf(&s, &sp)
+                .matches("location ~* /_[^/]*\\.php$")
+                .count(),
+            1,
+            "shared folder stays protected"
+        );
     }
 
     #[test]

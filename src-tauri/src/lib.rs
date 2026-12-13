@@ -210,6 +210,53 @@ async fn regenerate(state: State<'_, AppState>) -> CmdResult<String> {
 }
 
 #[tauri::command]
+async fn site_db(state: State<'_, AppState>, site: String) -> CmdResult<Option<tomahawk_core::sitedb::Credentials>> {
+    blocking(&state, move |e| e.site_db(&site)).await
+}
+
+#[tauri::command]
+async fn site_db_create(state: State<'_, AppState>, site: String, engine: String) -> CmdResult<tomahawk_core::sitedb::Credentials> {
+    blocking(&state, move |e| {
+        let engine = tomahawk_core::settings::DbEngine::ALL
+            .into_iter()
+            .find(|x| x.id() == engine)
+            .ok_or_else(|| anyhow::anyhow!("unknown database engine {engine}"))?;
+        e.site_db_create(&site, engine)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn site_db_drop(state: State<'_, AppState>, site: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.site_db_drop(&site)).await
+}
+
+#[tauri::command]
+async fn site_log(state: State<'_, AppState>, site: String, kind: String, lines: Option<usize>) -> CmdResult<String> {
+    blocking(&state, move |e| e.site_log(&site, &kind, lines.unwrap_or(300))).await
+}
+
+#[tauri::command]
+async fn site_error_counts(state: State<'_, AppState>) -> CmdResult<std::collections::BTreeMap<String, usize>> {
+    blocking(&state, |e| Ok(e.site_error_counts())).await
+}
+
+#[tauri::command]
+async fn dns_enable(state: State<'_, AppState>) -> CmdResult<String> {
+    blocking(&state, |e| e.enable_dns()).await
+}
+
+#[tauri::command]
+async fn dns_disable(state: State<'_, AppState>) -> CmdResult<()> {
+    blocking(&state, |e| e.disable_dns()).await
+}
+
+#[tauri::command]
+async fn dns_test(state: State<'_, AppState>) -> CmdResult<String> {
+    blocking(&state, |e| e.dns_test()).await
+}
+
+#[tauri::command]
 async fn reset_php_ini(state: State<'_, AppState>, version: String) -> CmdResult<String> {
     blocking(&state, move |e| Ok(e.reset_php_ini(&version)?.display().to_string())).await
 }
@@ -638,6 +685,14 @@ pub fn run() {
             trust_ca,
             sync_hosts,
             regenerate,
+            dns_enable,
+            site_db,
+            site_db_create,
+            site_db_drop,
+            site_log,
+            site_error_counts,
+            dns_disable,
+            dns_test,
             reset_php_ini,
             edit_php_ini,
             open_terminal,

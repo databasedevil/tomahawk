@@ -32,6 +32,22 @@ struct PhpWorker {
     child: Child,
 }
 
+/// A set of php-cgi workers. Shared pools are keyed by PHP version ("8.6.0"); a site
+/// whose .htaccess sets PHP options gets its own pool ("8.6.0@e666") started with those
+/// options, so they can't carry over to other sites' requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolSpec {
+    pub version: String,
+    pub site: Option<String>,
+    pub ini_args: Vec<(String, String)>,
+    pub workers: u16,
+}
+
+struct Pool {
+    spec: PoolSpec,
+    workers: Vec<PhpWorker>,
+}
+
 #[derive(Default)]
 struct Desired {
     php: BTreeSet<String>,
@@ -42,7 +58,9 @@ pub struct Engine {
     settings: RwLock<Settings>,
     monitor: Mutex<Monitor>,
     disk: DiskCache,
-    php: Mutex<BTreeMap<String, Vec<PhpWorker>>>,
+    php: Mutex<BTreeMap<String, Pool>>,
+    /// The pools the current sites need (refreshed on start / regenerate).
+    pool_plan: Mutex<Option<BTreeMap<String, PoolSpec>>>,
     desired: Mutex<Desired>,
     ops: Mutex<()>,
     installing: Mutex<HashSet<String>>,
@@ -51,6 +69,8 @@ pub struct Engine {
     bots: Mutex<BTreeMap<String, bots::BotProc>>,
     /// Bots Tomahawk stopped restarting, and why.
     bot_problems: Mutex<BTreeMap<String, String>>,
+    /// The built-in name server, when on.
+    dns: Mutex<Option<crate::dns::DnsServer>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,11 +133,13 @@ impl Engine {
             monitor: Mutex::new(Monitor::new()),
             disk: DiskCache::default(),
             php: Mutex::new(BTreeMap::new()),
+            pool_plan: Mutex::new(None),
             desired: Mutex::new(Desired::default()),
             ops: Mutex::new(()),
             installing: Mutex::new(HashSet::new()),
             bots: Mutex::new(BTreeMap::new()),
             bot_problems: Mutex::new(BTreeMap::new()),
+            dns: Mutex::new(None),
             sink,
         });
 
@@ -144,6 +166,14 @@ impl Engine {
             });
         }
         Self::spawn_watchdog(Arc::downgrade(&engine));
+        if engine.settings().dns_server {
+            if let Err(e) = engine.start_dns() {
+                engine.emit(
+                    "log",
+                    json!({ "message": format!("Tomahawk's name server didn't start: {e:#}") }),
+                );
+            }
+        }
         if engine.settings().ca_trusted {
             // Older installs trusted the CA before Tomahawk configured Firefox.
             let _ = tls::firefox_for_current_user();
@@ -188,10 +218,18 @@ impl Engine {
             );
         }
         let old = self.settings();
+        let mut new = new;
+        // These change only through their own actions (each needs an admin or Windows prompt).
+        new.dns_server = old.dns_server;
+        new.ca_trusted = old.ca_trusted;
         self.layout.ensure(&new.www_dir)?;
         new.save(&self.layout.settings_file())?;
         *self.settings.write().unwrap() = new.clone();
 
+        if new.dns_server && old.tld != new.tld {
+            crate::dns::set_rule(&new.tld, true)?;
+            self.start_dns()?;
+        }
         if old.path_integration != new.path_integration {
             shims::set_path_integration(&self.layout, new.path_integration)?;
         }
@@ -600,28 +638,70 @@ impl Engine {
 
     // ------------------------------------------------------------- configuration
 
-    fn php_versions_in_use(&self) -> BTreeSet<String> {
+    /// Which PHP pools the sites need, recomputed from settings and .htaccess files.
+    fn compute_pool_plan(&self) -> BTreeMap<String, PoolSpec> {
         let installed = self
             .installed()
             .remove(&ComponentKind::Php)
             .unwrap_or_default();
-        let mut set = BTreeSet::new();
+        let s = self.settings();
+        let shared_workers = s.php_workers.max(1) as u16;
+        let mut plan = BTreeMap::new();
+        let shared = |plan: &mut BTreeMap<String, PoolSpec>, v: &str| {
+            plan.entry(v.to_string()).or_insert_with(|| PoolSpec {
+                version: v.to_string(),
+                site: None,
+                ini_args: vec![],
+                workers: shared_workers,
+            });
+        };
         if let Some(v) = self.active_version(ComponentKind::Php) {
-            set.insert(v);
+            shared(&mut plan, &v);
         }
-        for ov in self
-            .settings
-            .read()
-            .unwrap()
-            .sites
-            .values()
-            .filter(|o| !o.parked)
-        {
-            if let Some(v) = ov.php.as_ref().filter(|v| installed.contains(v)) {
-                set.insert(v.clone());
+        for site in self.sites().into_iter().filter(|x| x.uses_php && !x.parked) {
+            let Some(v) = site.php.clone().filter(|v| installed.contains(v)) else {
+                continue;
+            };
+            let rules = crate::htaccess::scan_all(&site.docroot);
+            let mut args: Vec<(String, String)> = rules
+                .php_values
+                .iter()
+                .chain(rules.php_admin_values.iter())
+                .filter(|(k, val)| php_ini_safe(k) && php_ini_safe(val))
+                .cloned()
+                .collect();
+            if args.is_empty() {
+                shared(&mut plan, &v);
+                continue;
             }
+            // Later lines win, as in Apache.
+            let mut seen = HashSet::new();
+            args.reverse();
+            args.retain(|(k, _)| seen.insert(k.to_ascii_lowercase()));
+            args.reverse();
+            plan.insert(
+                format!("{v}@{}", site.name),
+                PoolSpec {
+                    version: v,
+                    site: Some(site.name.clone()),
+                    ini_args: args,
+                    workers: (shared_workers / 2).max(2),
+                },
+            );
         }
-        set
+        plan
+    }
+
+    fn pool_plan(&self) -> BTreeMap<String, PoolSpec> {
+        let plan = self.compute_pool_plan();
+        *self.pool_plan.lock().unwrap() = Some(plan.clone());
+        plan
+    }
+
+    /// The last computed plan (cheap; used by the overview poll).
+    fn cached_pool_plan(&self) -> BTreeMap<String, PoolSpec> {
+        let cached = self.pool_plan.lock().unwrap().clone();
+        cached.unwrap_or_else(|| self.pool_plan())
     }
 
     fn tool_sites(&self) -> Result<Vec<nginx::ToolSite>> {
@@ -731,17 +811,21 @@ include __DIR__ . '/adminer.php';
         let nginx_dir = self
             .layout
             .component_version_dir(ComponentKind::Nginx, &nginx_version);
-        let pools: BTreeMap<String, Vec<u16>> = {
-            let running = self.php.lock().unwrap();
-            if running.is_empty() {
-                // Not started yet: plan the ports nginx will use.
-                self.plan_php_ports()
-            } else {
-                running
-                    .iter()
-                    .map(|(v, w)| (v.clone(), w.iter().map(|w| w.port).collect()))
-                    .collect()
-            }
+        // When PHP is running, bring the pools in line with the sites first (a site may have
+        // gained or lost .htaccess PHP options); otherwise plan the ports nginx will use.
+        let running = !self.php.lock().unwrap().is_empty();
+        if running {
+            self.start_php_pools()?;
+        }
+        let pools: BTreeMap<String, Vec<u16>> = if running {
+            self.php
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, p)| (k.clone(), p.workers.iter().map(|w| w.port).collect()))
+                .collect()
+        } else {
+            self.plan_php_ports()
         };
         let default_php = self.active_version(ComponentKind::Php);
         let tools = self.tool_sites()?;
@@ -761,7 +845,9 @@ include __DIR__ . '/adminer.php';
             tools,
         })?;
 
-        if let Err(e) = hosts::sync(&domains, &self.layout.tmp()) {
+        if settings.dns_server {
+            // Names are answered by Tomahawk's own name server; the hosts file isn't needed.
+        } else if let Err(e) = hosts::sync(&domains, &self.layout.tmp()) {
             self.emit(
                 "log",
                 json!({ "message": format!("Hosts file not updated: {e:#}") }),
@@ -819,8 +905,218 @@ include __DIR__ . '/adminer.php';
         Ok(msg)
     }
 
+    fn start_dns(&self) -> Result<()> {
+        let tld = self.settings().tld;
+        let mut slot = self.dns.lock().unwrap();
+        if let Some(old) = slot.take() {
+            old.stop();
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        *slot = Some(crate::dns::DnsServer::start(&tld, 53)?);
+        Ok(())
+    }
+
+    fn stop_dns(&self) {
+        if let Some(s) = self.dns.lock().unwrap().take() {
+            s.stop();
+        }
+    }
+
+    /// Switch to Tomahawk's own name server for *.<tld>: one administrator prompt, and the
+    /// hosts file is never touched again for new sites.
+    pub fn enable_dns(&self) -> Result<String> {
+        let tld = self.settings().tld;
+        self.start_dns()?;
+        if let Err(e) = crate::dns::set_rule(&tld, true) {
+            self.stop_dns();
+            return Err(e);
+        }
+        {
+            let mut s = self.settings.write().unwrap();
+            s.dns_server = true;
+        }
+        self.save_settings()?;
+        self.changed();
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(match crate::dns::self_test(&tld) {
+            Ok(()) => format!("Windows now asks Tomahawk for every .{tld} name. New sites work right away, with no prompts."),
+            Err(e) => format!("The name server is on, but the first check failed ({e:#}). Try Test again in a few seconds."),
+        })
+    }
+
+    // ------------------------------------------------------------- per-site databases
+
+    fn adminer_base(&self) -> Option<String> {
+        let s = self.settings();
+        (s.adminer && self.active_version(ComponentKind::Adminer).is_some()).then(|| {
+            format!(
+                "{}://adminer.{}",
+                if s.https_default { "https" } else { "http" },
+                s.tld
+            )
+        })
+    }
+
+    /// The site's database and how to connect, if it has one.
+    pub fn site_db(&self, site: &str) -> Result<Option<crate::sitedb::Credentials>> {
+        let s = self.settings();
+        let Some(db) = s.sites.get(site).and_then(|o| o.database.clone()) else {
+            return Ok(None);
+        };
+        let port = s.db(db.engine).port;
+        Ok(Some(crate::sitedb::credentials(
+            &self.layout,
+            &db,
+            port,
+            self.adminer_base().as_deref(),
+        )))
+    }
+
+    /// Create a database and user for a site on the given engine (which must be running).
+    pub fn site_db_create(
+        &self,
+        site: &str,
+        engine: DbEngine,
+    ) -> Result<crate::sitedb::Credentials> {
+        self.site(site)?;
+        let version = self
+            .running_version(engine.kind())
+            .ok_or_else(|| anyhow!("start {} first (Databases)", engine.label()))?;
+        let dir = self.layout.component_version_dir(engine.kind(), &version);
+        let port = self.settings().db(engine).port;
+        let name = crate::sitedb::name_for(site);
+        let password = crate::sitedb::new_password();
+        crate::sitedb::create(engine, &dir, port, &name, &password)
+            .with_context(|| format!("creating the {} database {name}", engine.label()))?;
+        crate::secrets::set(
+            &self.layout,
+            crate::sitedb::SECRET_SERVICE,
+            &crate::sitedb::secret_key(engine, &name),
+            &password,
+        )?;
+        {
+            let mut s = self.settings.write().unwrap();
+            s.sites.entry(site.to_string()).or_default().database = Some(crate::sitedb::SiteDb {
+                engine,
+                name: name.clone(),
+                user: name,
+            });
+        }
+        self.save_settings()?;
+        self.changed();
+        Ok(self.site_db(site)?.expect("just created"))
+    }
+
+    /// Permanently delete a site's database and its user.
+    pub fn site_db_drop(&self, site: &str) -> Result<()> {
+        let s = self.settings();
+        let db = s
+            .sites
+            .get(site)
+            .and_then(|o| o.database.clone())
+            .ok_or_else(|| anyhow!("{site} has no database"))?;
+        let version = self
+            .running_version(db.engine.kind())
+            .ok_or_else(|| anyhow!("start {} first (Databases)", db.engine.label()))?;
+        let dir = self
+            .layout
+            .component_version_dir(db.engine.kind(), &version);
+        crate::sitedb::drop(db.engine, &dir, s.db(db.engine).port, &db.name)?;
+        crate::secrets::delete(
+            &self.layout,
+            crate::sitedb::SECRET_SERVICE,
+            &crate::sitedb::secret_key(db.engine, &db.name),
+        )?;
+        if let Some(o) = self.settings.write().unwrap().sites.get_mut(site) {
+            o.database = None;
+        }
+        self.save_settings()?;
+        self.changed();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- per-site logs
+
+    /// Last lines of a site's log: kind is "php", "error" or "access".
+    pub fn site_log(&self, site: &str, kind: &str, lines: usize) -> Result<String> {
+        if !matches!(kind, "php" | "error" | "access") {
+            bail!("unknown log");
+        }
+        let domain = self.site(site)?.domain;
+        let path = nginx::site_log(&self.layout, &domain, kind);
+        let text = match std::fs::read(&path) {
+            Ok(t) => t,
+            Err(_) => return Ok(String::new()),
+        };
+        let tail = &text[text.len().saturating_sub(512 * 1024)..];
+        let text = String::from_utf8_lossy(tail);
+        let all: Vec<&str> = text.lines().collect();
+        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+    }
+
+    /// PHP fatal and parse errors logged today, per site name (sites with none are left out).
+    pub fn site_error_counts(&self) -> BTreeMap<String, usize> {
+        let today = time::OffsetDateTime::now_utc().date();
+        let stamp = format!(
+            "[{:02}-{}-{}",
+            today.day(),
+            &format!("{:?}", today.month())[..3],
+            today.year()
+        );
+        let mut out = BTreeMap::new();
+        for site in self.sites() {
+            let path = nginx::site_log(&self.layout, &site.domain, "php");
+            let Ok(text) = std::fs::read(&path) else {
+                continue;
+            };
+            let tail = &text[text.len().saturating_sub(512 * 1024)..];
+            let n = String::from_utf8_lossy(tail)
+                .lines()
+                .filter(|l| {
+                    l.starts_with(&stamp)
+                        && (l.contains("PHP Fatal error") || l.contains("PHP Parse error"))
+                })
+                .count();
+            if n > 0 {
+                out.insert(site.name, n);
+            }
+        }
+        out
+    }
+
+    /// Go back to the hosts file (one administrator prompt to remove the rule; the hosts
+    /// file is updated again on the next change).
+    pub fn disable_dns(&self) -> Result<()> {
+        let tld = self.settings().tld;
+        crate::dns::set_rule(&tld, false)?;
+        self.stop_dns();
+        self.settings.write().unwrap().dns_server = false;
+        self.save_settings()?;
+        self.apply_config()?;
+        self.changed();
+        Ok(())
+    }
+
+    pub fn dns_test(&self) -> Result<String> {
+        let s = self.settings();
+        if !s.dns_server {
+            bail!("Tomahawk's name server is off; sites use the hosts file");
+        }
+        if self.dns.lock().unwrap().is_none() {
+            bail!("the name server isn't running (port 53 may be in use); restart Tomahawk");
+        }
+        crate::dns::self_test(&s.tld)?;
+        Ok(format!(
+            "Windows resolves *.{} to this computer through Tomahawk.",
+            s.tld
+        ))
+    }
+
     pub fn hosts_in_sync(&self) -> bool {
         let s = self.settings();
+        if s.dns_server {
+            return self.dns.lock().unwrap().is_some();
+        }
         let mut domains: Vec<String> = self.sites().iter().map(|x| x.domain.clone()).collect();
         if s.adminer && self.active_version(ComponentKind::Adminer).is_some() {
             domains.push(format!("adminer.{}", s.tld));
@@ -833,15 +1129,12 @@ include __DIR__ . '/adminer.php';
 
     fn plan_php_ports(&self) -> BTreeMap<String, Vec<u16>> {
         let s = self.settings();
-        self.php_versions_in_use()
+        self.pool_plan()
             .into_iter()
             .enumerate()
-            .map(|(slot, v)| {
+            .map(|(slot, (key, spec))| {
                 let base = s.php_base_port + (slot as u16) * 20;
-                (
-                    v,
-                    (0..s.php_workers.max(1) as u16).map(|i| base + i).collect(),
-                )
+                (key, (0..spec.workers).map(|i| base + i).collect())
             })
             .collect()
     }
@@ -872,28 +1165,32 @@ include __DIR__ . '/adminer.php';
     }
 
     fn start_php_pools(&self) -> Result<()> {
-        let wanted = self.php_versions_in_use();
+        let wanted = self.pool_plan();
         let s = self.settings();
         let mut pools = self.php.lock().unwrap();
-        // Stop pools no longer needed.
+        // Stop pools that are no longer needed or whose options changed.
         let stale: Vec<String> = pools
-            .keys()
-            .filter(|v| !wanted.contains(*v))
-            .cloned()
+            .iter()
+            .filter(|(k, p)| wanted.get(*k) != Some(&p.spec))
+            .map(|(k, _)| k.clone())
             .collect();
-        for v in stale {
-            if let Some(mut ws) = pools.remove(&v) {
-                for w in ws.iter_mut() {
+        for k in stale {
+            if let Some(mut p) = pools.remove(&k) {
+                for w in p.workers.iter_mut() {
                     let _ = w.child.kill();
+                    let _ = w.child.wait();
                 }
             }
         }
-        let used: HashSet<u16> = pools.values().flatten().map(|w| w.port).collect();
-        for v in &wanted {
-            if pools.contains_key(v) {
+        let mut used: HashSet<u16> = pools
+            .values()
+            .flat_map(|p| p.workers.iter().map(|w| w.port))
+            .collect();
+        for (key, spec) in &wanted {
+            if pools.contains_key(key) {
                 continue;
             }
-            let n = s.php_workers.max(1) as u16;
+            let n = spec.workers.max(1);
             // First block of free ports (in steps of 20) not used by another pool.
             let mut base = s.php_base_port;
             while (0..n).any(|i| used.contains(&(base + i)) || crate::util::port_in_use(base + i)) {
@@ -905,22 +1202,34 @@ include __DIR__ . '/adminer.php';
             let mut workers = Vec::new();
             for i in 0..n {
                 let port = base + i;
+                used.insert(port);
                 workers.push(PhpWorker {
                     port,
-                    child: services::php_worker_start(&self.layout, v, port)?,
+                    child: services::php_worker_start(
+                        &self.layout,
+                        &spec.version,
+                        port,
+                        &spec.ini_args,
+                    )?,
                 });
             }
-            pools.insert(v.clone(), workers);
+            pools.insert(
+                key.clone(),
+                Pool {
+                    spec: spec.clone(),
+                    workers,
+                },
+            );
         }
-        self.desired.lock().unwrap().php = wanted;
+        self.desired.lock().unwrap().php = wanted.keys().cloned().collect();
         Ok(())
     }
 
     fn stop_php_pools(&self) {
         self.desired.lock().unwrap().php.clear();
         let mut pools = self.php.lock().unwrap();
-        for ws in pools.values_mut() {
-            for w in ws.iter_mut() {
+        for p in pools.values_mut() {
+            for w in p.workers.iter_mut() {
                 let _ = w.child.kill();
                 let _ = w.child.wait();
             }
@@ -945,13 +1254,18 @@ include __DIR__ . '/adminer.php';
             let mut restarted = 0;
             {
                 let mut pools = e.php.lock().unwrap();
-                for (v, ws) in pools.iter_mut() {
-                    if !desired.contains(v) {
+                for (k, p) in pools.iter_mut() {
+                    if !desired.contains(k) {
                         continue;
                     }
-                    for w in ws.iter_mut() {
+                    for w in p.workers.iter_mut() {
                         if matches!(w.child.try_wait(), Ok(Some(_))) {
-                            if let Ok(c) = services::php_worker_start(&e.layout, v, w.port) {
+                            if let Ok(c) = services::php_worker_start(
+                                &e.layout,
+                                &p.spec.version,
+                                w.port,
+                                &p.spec.ini_args,
+                            ) {
                                 w.child = c;
                                 restarted += 1;
                             }
@@ -1145,40 +1459,78 @@ include __DIR__ . '/adminer.php';
             hint: Some(format!("Sites at *.{}", settings.tld)),
         });
 
+        let plan = self.cached_pool_plan();
         let pools = self.php.lock().unwrap();
-        let in_use = self.php_versions_in_use();
-        for v in installed
+        let default_php = self.active_version(ComponentKind::Php);
+        let mut php_rows: Vec<(String, PoolSpec, bool)> = installed
             .get(&ComponentKind::Php)
             .cloned()
             .unwrap_or_default()
-        {
-            let workers = pools.get(&v);
-            let pids: Vec<u32> = workers
-                .map(|ws| ws.iter().map(|w| w.child.id()).collect())
+            .into_iter()
+            .map(|v| {
+                let used = plan.contains_key(&v);
+                (
+                    v.clone(),
+                    PoolSpec {
+                        version: v,
+                        site: None,
+                        ini_args: vec![],
+                        workers: 0,
+                    },
+                    used,
+                )
+            })
+            .collect();
+        php_rows.extend(
+            plan.iter()
+                .filter(|(_, sp)| sp.site.is_some())
+                .map(|(k, sp)| (k.clone(), sp.clone(), true)),
+        );
+        for (key, spec, in_use) in php_rows {
+            let pool = pools.get(&key);
+            let pids: Vec<u32> = pool
+                .map(|p| p.workers.iter().map(|w| w.child.id()).collect())
                 .unwrap_or_default();
             let u = monitor.usage_of(&pids);
-            let is_default = self.active_version(ComponentKind::Php).as_deref() == Some(v.as_str());
+            let v = &spec.version;
+            let (label, hint) = match &spec.site {
+                Some(site) => (
+                    format!("PHP {} · {site}", crate::util::minor_of(v)),
+                    format!(
+                        "Own workers for {site}: its .htaccess sets {}",
+                        spec.ini_args
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+                None => (
+                    format!("PHP {}", crate::util::minor_of(v)),
+                    if default_php.as_deref() == Some(v.as_str()) {
+                        "Default PHP · runs with the web server".into()
+                    } else if in_use {
+                        "Used by some sites · runs with the web server".into()
+                    } else {
+                        "Not used by any site".into()
+                    },
+                ),
+            };
             services.push(ServiceStatus {
-                id: format!("php:{v}"),
+                id: format!("php:{key}"),
                 group: "php",
-                label: format!("PHP {}", crate::util::minor_of(&v)),
+                label,
                 version: Some(v.clone()),
                 installed: true,
                 running: !u.pids.is_empty(),
-                enabled: in_use.contains(&v),
-                ports: workers
-                    .map(|ws| ws.iter().map(|w| w.port).collect())
+                enabled: in_use,
+                ports: pool
+                    .map(|p| p.workers.iter().map(|w| w.port).collect())
                     .unwrap_or_default(),
                 cpu: u.cpu,
                 memory: u.memory,
                 processes: u.pids.len(),
-                hint: Some(if is_default {
-                    "Default PHP · runs with the web server".into()
-                } else if in_use.contains(&v) {
-                    "Used by some sites · runs with the web server".into()
-                } else {
-                    "Not used by any site".into()
-                }),
+                hint: Some(hint),
             });
         }
         drop(pools);
@@ -1922,6 +2274,11 @@ fn guess_token_env(dir: &Path) -> Option<String> {
     .map(str::to_string)
 }
 
+/// php.ini names/values passed on the php-cgi command line: no line breaks or quotes.
+fn php_ini_safe(s: &str) -> bool {
+    !s.is_empty() && !s.contains(['\n', '\r', '"', '\0'])
+}
+
 fn db_from_id(id: &str) -> Option<DbEngine> {
     DbEngine::ALL.into_iter().find(|e| e.id() == id)
 }
@@ -1929,8 +2286,8 @@ fn db_from_id(id: &str) -> Option<DbEngine> {
 impl Drop for Engine {
     fn drop(&mut self) {
         if let Ok(mut pools) = self.php.lock() {
-            for ws in pools.values_mut() {
-                for w in ws.iter_mut() {
+            for p in pools.values_mut() {
+                for w in p.workers.iter_mut() {
                     let _ = w.child.kill();
                 }
             }

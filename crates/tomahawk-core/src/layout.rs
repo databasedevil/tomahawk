@@ -97,6 +97,7 @@ impl Layout {
             self.nginx_prefix().join("temp"),
             self.tls().join("sites"),
             self.logs(),
+            self.logs().join("sites"),
             self.tmp(),
             self.landing(),
             www.to_path_buf(),

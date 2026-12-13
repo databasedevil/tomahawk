@@ -29,6 +29,7 @@ const state = {
     ca_trusted: true,
     path_integration: true,
     auto_update: true,
+    dns_server: true,
     sites: { legacy: { php: "8.2.29", https: null, docroot: null }, docs: { parked: true } },
   },
   bots: [
@@ -188,6 +189,11 @@ export async function mock(cmd, args) {
     case "log_tail": return `2026/12/13 10:02:11 [notice] 4120#2212: signal process started\n2026/12/13 10:02:12 [notice] using inherited sockets\n(demo log: ${args.name})`;
     case "app_info": return { version: "0.1.0", root: "C:\\Tomahawk", rootOverride: null };
     case "update_check": await wait(600); return { current: "0.4.0", available: "0.4.1", notes: "Faster site configs and bug fixes.", date: "2026-12-14" };
+    case "site_error_counts": return { "acme-store": 3 };
+    case "site_db": return args.site === "acme-store" ? { engine: "postgres", host: "127.0.0.1", port: 5432, name: "acme_store", user: "acme_store", password: "9f2c41d07a6b4e1d8c3a5f60b2e7d913", dsn: "pgsql:host=127.0.0.1;port=5432;dbname=acme_store", adminer_url: "https://adminer.test/?pgsql=127.0.0.1:5432&username=acme_store&db=acme_store" } : null;
+    case "site_db_create": await wait(700); return { engine: args.engine, host: "127.0.0.1", port: 5432, name: args.site.replace(/-/g, "_"), user: args.site.replace(/-/g, "_"), password: "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e", dsn: `pgsql:host=127.0.0.1;port=5432;dbname=${args.site.replace(/-/g, "_")}`, adminer_url: null };
+    case "site_log": return args.kind === "php" ? "[13-Dec-2026 18:02:11 UTC] PHP Fatal error:  Uncaught Error: Call to undefined function cart_total() in C:\\Tomahawk\\www\\acme-store\\app\\Checkout.php:42\n[13-Dec-2026 18:05:40 UTC] PHP Warning:  Undefined array key \"sku\" in C:\\Tomahawk\\www\\acme-store\\app\\Cart.php on line 17" : "127.0.0.1 - - [13/Dec/2026:18:05:40 +0000] \"GET / HTTP/2.0\" 200 5120";
+    case "dns_test": await wait(400); return "Windows resolves *.test to this computer through Tomahawk.";
     case "bots": return structuredClone(state.bots);
     case "bot_manifest": return structuredClone({ ...state.manifest, name: state.bots.find((b) => b.id === args.id)?.name ?? "Bot" });
     case "bot_save_manifest": state.manifest = args.manifest; await wait(300); return args.manifest;

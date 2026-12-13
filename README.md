@@ -48,6 +48,24 @@ The **TomaCord** screen creates, imports and runs Discord bots on Tomahawk's Nod
 TomaCord bots live in `C:\Tomahawk\bots\<name>\` (`tomacord.json`, `commands\`, `functions\`, `data.json`).
 The runtime and discord.js 14 are installed once into `bots\_runtime` the first time a bot starts.
 
+## Site names without admin prompts
+
+By default each new site is added to the Windows hosts file, which needs an administrator prompt. In
+**Settings → System integration → Stop the prompts** Tomahawk switches to its own small name server: Windows
+sends only `.test` lookups to it (through a Name Resolution Policy rule, added with one administrator
+prompt), and every `*.test` name then points at this computer with no more prompts. Other names are
+unaffected. **Use hosts file** switches back. The name server runs inside Tomahawk, so keep it running
+(it lives in the tray) for `.test` names to resolve.
+
+## Per-site databases and logs
+
+- In a site's settings, **Create database** makes a PostgreSQL, MariaDB or MySQL database and user just for that
+  site (named after it). The password is kept in Windows Credential Manager (*Tomahawk databases*); the settings
+  show it with a copy button, the PDO connection string, and an **Open in Adminer** link.
+- Each site logs separately to `logs\sites\<domain>.php.log` (PHP errors), `.error.log` (server errors) and
+  `.access.log` (requests). The logs button on a site's row shows them, and sites with PHP fatal or parse errors
+  today get a red badge.
+
 ## Updates
 
 Tomahawk checks for a new version each time it starts and installs it on its own (turn this off in
@@ -129,7 +147,11 @@ To hand-tune a site's Nginx config, add the line `# tomahawk:keep` to its file i
   PHP), except `/_shared/mirror-data/`. Folders starting with `_` are never sites themselves.
 - **Streaming:** on automatically when a site's PHP sends `text/event-stream` or `X-Accel-Buffering`; otherwise turn on *Stream PHP output* in a site's settings (or add `# tomahawk:stream`) to disable nginx
   buffering and gzip for its PHP responses. Tomahawk's `php.ini` sets `output_buffering = Off`.
-- **PHP workers:** 8 php-cgi workers per PHP version by default; each restarts after 500 requests.
+- **PHP workers:** 8 php-cgi workers per PHP version by default; each restarts after 500 requests. A site
+  whose `.htaccess` sets PHP options (`php_value`, `php_flag`) gets its own smaller set of workers started with
+  those options, so they can never carry over to another site's requests.
+- **Underscore scripts** such as `_test.php` or `_debug.php` are blocked on every site and in `/_shared/`
+  (they're usually one-off tools). Allow them for one site by listing `_` under its *Allowed folders*.
 
 Use **Sites → Regenerate configs** after changing files such as `.htaccess`: it rewrites every config, runs
 `nginx -t`, and reloads nginx.

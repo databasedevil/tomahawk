@@ -62,6 +62,8 @@ pub struct SiteOverride {
     pub allow_dirs: Vec<String>,
     /// Parked: nothing is served and no code runs; every request gets a "parked" page.
     pub parked: bool,
+    /// The site's own database, if one was created in Tomahawk.
+    pub database: Option<crate::sitedb::SiteDb>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,8 @@ pub struct Settings {
     pub prefer_system_git: bool,
     /// The local certificate authority has been added to the Windows trust store.
     pub ca_trusted: bool,
+    /// Use Tomahawk's own name server for *.<tld> instead of the hosts file.
+    pub dns_server: bool,
     /// bin\shims has been added to the user PATH.
     pub path_integration: bool,
 
@@ -173,6 +177,7 @@ impl Settings {
             prefer_system_git: true,
             ca_trusted: false,
             path_integration: false,
+            dns_server: false,
             sites: BTreeMap::new(),
             bots: BTreeMap::new(),
             shared_dir: None,

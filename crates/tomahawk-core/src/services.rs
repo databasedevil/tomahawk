@@ -114,7 +114,14 @@ pub fn php_cgi_exe(layout: &Layout, version: &str) -> PathBuf {
 
 /// Start one php-cgi worker. php-cgi can't fork on Windows, so Tomahawk runs
 /// several workers per version and nginx balances across them.
-pub fn php_worker_start(layout: &Layout, version: &str, port: u16) -> Result<Child> {
+/// `ini` are extra php.ini settings for this worker only (`-d name=value`), used for
+/// sites whose .htaccess sets PHP options, so they never leak into other sites.
+pub fn php_worker_start(
+    layout: &Layout,
+    version: &str,
+    port: u16,
+    ini_args: &[(String, String)],
+) -> Result<Child> {
     let dir = crate::php::php_dir(layout, version);
     let ini = crate::php::ensure_ini(layout, version, false)?;
     let (o, e) = log_file(layout, &format!("php-{version}"))?;
@@ -127,6 +134,11 @@ pub fn php_worker_start(layout: &Layout, version: &str, port: u16) -> Result<Chi
         .arg(format!("127.0.0.1:{port}"))
         .arg("-c")
         .arg(&ini)
+        .args(
+            ini_args
+                .iter()
+                .flat_map(|(k, v)| ["-d".to_string(), format!("{k}={v}")]),
+        )
         // Each worker exits after this many requests (bounding memory leaks);
         // Tomahawk's watchdog starts a replacement on the same port within a second.
         .env("PHP_FCGI_MAX_REQUESTS", PHP_MAX_REQUESTS)

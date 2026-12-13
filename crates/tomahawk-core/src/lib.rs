@@ -4,6 +4,7 @@
 
 pub mod bots;
 pub mod catalog;
+pub mod dns;
 pub mod engine;
 pub mod git;
 pub mod hosts;
@@ -13,9 +14,11 @@ pub mod layout;
 pub mod monitor;
 pub mod nginx;
 pub mod php;
+pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod shims;
+pub mod sitedb;
 pub mod sites;
 pub mod tls;
 pub mod util;

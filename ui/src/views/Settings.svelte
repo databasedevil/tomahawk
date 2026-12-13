@@ -94,9 +94,19 @@
         {:else}<button class="btn" onclick={() => act("ca", api.trustCa, "Certificate authority trusted")}>Trust certificate</button>{/if}
       </div>
       <div class="set">
-        <div><b>Hosts file</b><p class="faint">Site names are added to the Windows hosts file automatically. Updating it shows an administrator prompt.</p></div>
-        {#if app.overview?.hosts_in_sync}<span class="pill ok"><Icon name="check" size={12} /> Up to date</span>
-        {:else}<button class="btn" onclick={() => act("hosts", api.syncHosts, "Hosts file updated")}>Update now</button>{/if}
+        {#if app.settings.dns_server}
+          <div><b>Site names: Tomahawk's name server</b><p class="faint">Windows asks Tomahawk for every <code>.{app.settings.tld}</code> name, so new sites work right away with no administrator prompts. Other names aren't affected.</p></div>
+          <div class="row">
+            <button class="btn" disabled={app.busy.dns} onclick={() => act("dns", api.dnsTest, (m) => m)}>Test</button>
+            <button class="btn ghost" disabled={app.busy.dns} onclick={() => act("dns", api.dnsDisable, "Back to the hosts file")}>Use hosts file</button>
+          </div>
+        {:else}
+          <div><b>Site names: hosts file</b><p class="faint">Each new site is added to the Windows hosts file, which needs an administrator prompt. Switch to Tomahawk's own name server to stop those prompts (one prompt to switch).</p></div>
+          <div class="row">
+            {#if !app.overview?.hosts_in_sync}<button class="btn" onclick={() => act("hosts", api.syncHosts, "Hosts file updated")}>Update now</button>{/if}
+            <button class="btn primary" disabled={app.busy.dns} onclick={() => act("dns", api.dnsEnable, (m) => m)}>Stop the prompts</button>
+          </div>
+        {/if}
       </div>
       <div class="set">
         <div><b>Add tools to PATH</b><p class="faint">Makes <code>php</code>, <code>composer</code>, <code>node</code>, <code>npm</code> (and MinGit's <code>git</code>) available in any terminal, using your default versions. Open terminals must be restarted.</p></div>

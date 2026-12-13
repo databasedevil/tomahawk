@@ -502,82 +502,18 @@ pub fn unique_id(layout: &Layout, wanted: &str, taken: &dyn Fn(&str) -> bool) ->
 
 // ------------------------------------------------------------------ tokens
 
-#[cfg_attr(not(windows), allow(dead_code))]
 const KEYRING_SERVICE: &str = "Tomahawk TomaCord";
 
 pub fn set_token(layout: &Layout, id: &str, token: &str) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = layout;
-        keyring::Entry::new(KEYRING_SERVICE, id)?
-            .set_password(token)
-            .context("saving to Windows Credential Manager")?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        // Development fallback off Windows: a private file.
-        let mut all = file_tokens(layout);
-        all.insert(id.to_string(), token.to_string());
-        write_file_tokens(layout, &all)
-    }
+    crate::secrets::set(layout, KEYRING_SERVICE, id, token)
 }
 
 pub fn get_token(layout: &Layout, id: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        let _ = layout;
-        keyring::Entry::new(KEYRING_SERVICE, id)
-            .ok()?
-            .get_password()
-            .ok()
-    }
-    #[cfg(not(windows))]
-    {
-        file_tokens(layout).get(id).cloned()
-    }
+    crate::secrets::get(layout, KEYRING_SERVICE, id)
 }
 
 pub fn delete_token(layout: &Layout, id: &str) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = layout;
-        match keyring::Entry::new(KEYRING_SERVICE, id)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let mut all = file_tokens(layout);
-        all.remove(id);
-        write_file_tokens(layout, &all)
-    }
-}
-
-#[cfg(not(windows))]
-fn file_tokens(layout: &Layout) -> std::collections::BTreeMap<String, String> {
-    std::fs::read_to_string(layout.etc().join("bot-tokens.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(not(windows))]
-fn write_file_tokens(
-    layout: &Layout,
-    all: &std::collections::BTreeMap<String, String>,
-) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::create_dir_all(layout.etc())?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(layout.etc().join("bot-tokens.json"))?;
-    f.write_all(serde_json::to_string(all)?.as_bytes())?;
-    Ok(())
+    crate::secrets::delete(layout, KEYRING_SERVICE, id)
 }
 
 // ------------------------------------------------------------------ Discord API

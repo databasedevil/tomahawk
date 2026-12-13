@@ -111,6 +111,7 @@
           <Icon name="alert" size={16} />
           <span>Some site addresses aren't in the Windows hosts file yet, so <b>.{app.settings?.tld}</b> links may not open.</span>
           <button class="btn sm" onclick={() => act("hosts", api.syncHosts, "Hosts file updated")}>Update (needs admin)</button>
+          <button class="btn sm ghost" title="Tomahawk answers .{app.settings?.tld} names itself; one admin prompt, then none" onclick={() => act("dns", api.dnsEnable, (m) => m)}>Stop these prompts</button>
         </div>
       {/if}
       {#if !o.ca_trusted}
