@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tomahawk",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "identifier": "dev.tomahawk.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,16 +29,38 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "publisher": "Tomahawk",
-    "shortDescription": "Local web development stack",
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "DigitalSerpent",
+    "shortDescription": "Local web development stack by DigitalSerpent",
     "longDescription": "Tomahawk runs Nginx, PHP, PostgreSQL, MariaDB, MySQL and Node.js for local development on Windows.",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
       "nsis": {
         "installMode": "currentUser",
         "displayLanguageSelector": false
+      }
+    },
+    "copyright": "© 2026 DigitalSerpent",
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc1RjUzRjFBRkI0RUVEOTkKUldTWjdVNzdHai8xZFlDS040ZHdBSHMrSTM3YmRLMHJjdUt4UnpvTkJTdGIxYitXWGpuMHZwVlYK",
+      "endpoints": [
+        "https://github.com/databasedevil/tomahawk-releases/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

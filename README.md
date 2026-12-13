@@ -1,5 +1,7 @@
 # Tomahawk
 
+*by DigitalSerpent*
+
 A local web development stack for Windows, in the spirit of XAMPP: **Nginx**, multiple **PHP** versions,
 **PostgreSQL** (primary), **MariaDB** and **MySQL** (for legacy projects), **Node.js** and **Composer**, managed from one modern desktop app.
 
@@ -45,6 +47,26 @@ The **TomaCord** screen creates, imports and runs Discord bots on Tomahawk's Nod
 
 TomaCord bots live in `C:\Tomahawk\bots\<name>\` (`tomacord.json`, `commands\`, `functions\`, `data.json`).
 The runtime and discord.js 14 are installed once into `bots\_runtime` the first time a bot starts.
+
+## Updates
+
+Tomahawk checks for a new version each time it starts and installs it on its own (turn this off in
+**Settings → Updates**, which also has a **Check for updates** button). Nginx and the databases keep running
+during an update; PHP workers and bots that were running are restarted when Tomahawk reopens.
+
+Updates are published to the public `databasedevil/tomahawk-releases` repository (installers and
+`latest.json` only; the source stays private) and are signed: Tomahawk only installs files signed with
+the project's updater key.
+
+**To release a version:** push a tag such as `v0.4.0` (`git tag -a v0.4.0 -m "What changed"` then
+`git push origin v0.4.0`). The build uses the tag as the version number, signs the installer and publishes
+it with the tag message as release notes. Each new tag must be a higher version than the last.
+
+## Parking sites
+
+**Park** a site (the stop button on its row in **Sites**) to switch it off without deleting anything: Nginx
+answers every request for it with a short “parked” page (HTTP 503), no files are served and none of its
+code runs. Its PHP version isn't started unless another site uses it. Unpark it to serve it again.
 
 ## Installing
 

@@ -423,6 +423,74 @@ async fn pick_file(app: AppHandle, filter_name: Option<String>, extensions: Opti
     Ok(picked.map(|p| p.to_string()))
 }
 
+// ------------------------------------------------------------------ updates
+
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    current: String,
+    available: Option<String>,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+#[tauri::command]
+async fn update_check(app: AppHandle) -> CmdResult<UpdateInfo> {
+    use tauri_plugin_updater::UpdaterExt;
+    let current = app.package_info().version.to_string();
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    Ok(UpdateInfo {
+        current,
+        available: update.as_ref().map(|u| u.version.clone()),
+        notes: update.as_ref().and_then(|u| u.body.clone()),
+        date: update.as_ref().and_then(|u| u.date.map(|d| d.to_string())),
+    })
+}
+
+#[tauri::command]
+async fn update_install(app: AppHandle, state: State<'_, AppState>) -> CmdResult<bool> {
+    run_update(app, state.engine.clone()).await
+}
+
+/// Download and install the newest version, if there is one. Bots and PHP workers are
+/// stopped first (they're restarted after the update); nginx and databases keep running.
+/// On Windows the installer closes Tomahawk and opens the new version.
+async fn run_update(app: AppHandle, engine: Arc<Engine>) -> Result<bool, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some(update) = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let version = update.version.clone();
+    let _ = app.emit("update-status", json!({ "state": "downloading", "version": version }));
+    let progress = app.clone();
+    let mut done: u64 = 0;
+    let bytes = update
+        .download(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = progress.emit("update-progress", json!({ "done": done, "total": total }));
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Downloading the update failed: {e}"))?;
+    let _ = app.emit("update-status", json!({ "state": "installing", "version": version }));
+    let e = engine.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || e.prepare_for_update()).await;
+    update.install(bytes).map_err(|e| format!("Installing the update failed: {e}"))?;
+    app.restart();
+}
+
 // ------------------------------------------------------------------ setup
 
 fn root_override_file(app: &AppHandle) -> Option<PathBuf> {
@@ -507,11 +575,22 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
             let root = resolve_root(&handle);
             let engine = Engine::open(&root, Arc::new(TauriSink(handle.clone())))
                 .map_err(|e| format!("Tomahawk could not open {}: {e:#}", root.display()))?;
+            // Check for a new version shortly after start (release builds only).
+            if engine.settings().auto_update && !cfg!(debug_assertions) {
+                let (h, e) = (handle.clone(), engine.clone());
+                tauri::async_runtime::spawn(async move {
+                    let _ = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(3))).await;
+                    if let Err(err) = run_update(h.clone(), e).await {
+                        let _ = h.emit("update-status", json!({ "state": "error", "message": err }));
+                    }
+                });
+            }
             if engine.settings().auto_start {
                 let e = engine.clone();
                 std::thread::spawn(move || {
@@ -590,6 +669,8 @@ pub fn run() {
             bot_stop,
             bot_restart,
             pick_file,
+            update_check,
+            update_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tomahawk");

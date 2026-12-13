@@ -64,7 +64,13 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
     let rules: Vec<SiteRules> = input
         .sites
         .iter()
-        .map(|s| crate::htaccess::scan_all(&s.docroot))
+        .map(|s| {
+            if s.parked {
+                SiteRules::default()
+            } else {
+                crate::htaccess::scan_all(&s.docroot)
+            }
+        })
         .collect();
     let types: Vec<(String, Vec<String>)> =
         rules.iter().flat_map(|r| r.mime_types.clone()).collect();
@@ -109,6 +115,23 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
         let previous = std::fs::read_to_string(&path).unwrap_or_default();
         if is_kept(&previous) {
             stats.kept += 1;
+            continue;
+        }
+        if site.parked {
+            let tls = if site.https {
+                Some(crate::tls::ensure_site_cert(layout, &site.domain)?)
+            } else {
+                None
+            };
+            std::fs::write(
+                &path,
+                parked_conf(
+                    input.settings,
+                    &site.domain,
+                    tls.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
+                ),
+            )?;
+            stats.written += 1;
             continue;
         }
         let upstream = site
@@ -743,15 +766,50 @@ pub fn detect_streaming(docroot: &Path) -> bool {
         })
 }
 
+/// A parked site: no files, no PHP, no rewrites. Every request gets a 503 page.
+pub fn parked_conf(s: &Settings, domain: &str, tls: Option<(&Path, &Path)>) -> String {
+    let mut c = String::new();
+    let _ = writeln!(
+        c,
+        "{HEADER} for {domain} (parked). Unpark the site in Tomahawk to serve it again."
+    );
+    let names = format!("{domain} www.{domain} *.{domain}");
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><title>Parked</title><body style=\\\"font:15px system-ui;background:#0f1115;color:#9aa1ad;display:grid;place-items:center;height:90vh;margin:0\\\"><div><h1 style=\\\"color:#e7e9ee;font-weight:600\\\">{domain} is parked</h1><p>This site is switched off in Tomahawk.</p></div>"
+    );
+    let mut block = |listen: String, extra: &str| {
+        let _ = writeln!(c, "\nserver {{");
+        let _ = writeln!(c, "    listen {listen};");
+        let _ = writeln!(c, "    server_name {names};");
+        c.push_str(extra);
+        let _ = writeln!(c, "    default_type text/html;");
+        let _ = writeln!(c, "    add_header Cache-Control \"no-store\" always;");
+        let _ = writeln!(c, "    add_header Retry-After \"3600\" always;");
+        let _ = writeln!(c, "    location / {{ return 503 \"{body}\"; }}");
+        let _ = writeln!(c, "}}");
+    };
+    block(s.http_port.to_string(), "");
+    if let Some((crt, key)) = tls {
+        let extra = format!(
+            "    http2 on;\n    ssl_certificate \"{}\";\n    ssl_certificate_key \"{}\";\n    ssl_protocols TLSv1.2 TLSv1.3;\n",
+            slash(crt),
+            slash(key)
+        );
+        block(format!("{} ssl", s.https_port), &extra);
+    }
+    c
+}
+
 fn write_landing(input: &NginxInput) -> Result<()> {
     let mut rows = String::new();
     for s in input.sites {
         let _ = write!(
             rows,
-            "<a class=\"site\" href=\"{url}\"><b>{name}</b><span>{url}</span><em>{fw}</em></a>",
+            "<a class=\"site{cls}\" href=\"{url}\"><b>{name}</b><span>{url}</span><em>{fw}</em></a>",
+            cls = if s.parked { " parked" } else { "" },
             url = html(&s.url),
             name = html(&s.name),
-            fw = s.framework
+            fw = if s.parked { "Parked" } else { s.framework }
         );
     }
     if rows.is_empty() {
@@ -765,9 +823,9 @@ main{{max-width:760px;margin:64px auto;padding:0 24px}}
 h1{{font-size:28px;margin:0 0 4px;letter-spacing:-.02em}} h1 i{{color:#ff6a3d;font-style:normal}}
 p.lead{{color:#9aa1ad;margin:0 0 28px}}
 .site{{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:14px 16px;margin-bottom:8px;border-radius:10px;background:#171a21;border:1px solid #232733;color:inherit;text-decoration:none}}
-.site:hover{{border-color:#ff6a3d}} .site span{{color:#9aa1ad;font-size:13px}} .site em{{grid-row:1/3;grid-column:2;align-self:center;color:#9aa1ad;font-style:normal;font-size:12px}}
+.site:hover{{border-color:#ff6a3d}} .site.parked{{opacity:.45}} .site span{{color:#9aa1ad;font-size:13px}} .site em{{grid-row:1/3;grid-column:2;align-self:center;color:#9aa1ad;font-style:normal;font-size:12px}}
 .empty{{color:#9aa1ad}}
-</style></head><body><main><h1><i>&#9650;</i> Tomahawk</h1><p class="lead">Your local sites</p>{rows}</main></body></html>"#
+</style></head><body><main><h1><i>&#9650;</i> Tomahawk</h1><p class="lead">Your local sites</p>{rows}<p class="lead" style="margin-top:28px;font-size:12px">Tomahawk by DigitalSerpent</p></main></body></html>"#
     );
     std::fs::create_dir_all(input.layout.landing())?;
     std::fs::write(input.layout.landing().join("index.html"), page)?;
@@ -917,6 +975,19 @@ mod tests {
             std::fs::read_to_string(&custom).unwrap(),
             "# my own config\n# tomahawk:keep\nserver {}\n"
         );
+    }
+
+    #[test]
+    fn parked_site_serves_nothing() {
+        let s = Settings::defaults_for(Path::new("/t"));
+        let c = parked_conf(
+            &s,
+            "old.test",
+            Some((Path::new("/c.crt"), Path::new("/c.key"))),
+        );
+        assert!(!c.contains("root ") && !c.contains("fastcgi") && !c.contains("rewrite"));
+        assert_eq!(c.matches("return 503").count(), 2);
+        assert!(c.contains("listen 443 ssl;"));
     }
 
     #[test]

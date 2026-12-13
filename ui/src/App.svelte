@@ -85,6 +85,16 @@
   </main>
 </div>
 
+{#if app.update}
+  <div class="updating" role="status">
+    <div class="card">
+      <b>{app.update.state === "installing" ? "Installing" : "Downloading"} Tomahawk {app.update.version}…</b>
+      <div class="ubar"><i style="width:{app.update.state === 'installing' ? 100 : app.update.total ? (app.update.done / app.update.total) * 100 : 10}%"></i></div>
+      <span class="faint">Tomahawk will reopen by itself. Your sites and databases keep running.</span>
+    </div>
+  </div>
+{/if}
+
 <div class="toasts" aria-live="polite">
   {#each app.toasts as t (t.id)}
     <div class="toast {t.kind}">
@@ -121,4 +131,8 @@
   .toast.error { border-left-color: var(--err); }
   .msg { flex: 1; white-space: pre-wrap; user-select: text; padding-top: 4px; }
   @keyframes rise { from { transform: translateY(8px); opacity: 0; } }
+  .updating { position: fixed; inset: 0; background: rgba(5,6,9,.65); display: grid; place-items: center; z-index: 200; }
+  .updating .card { width: 380px; padding: 22px; display: grid; gap: 12px; }
+  .ubar { height: 6px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
+  .ubar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
 </style>

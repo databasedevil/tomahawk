@@ -122,9 +122,26 @@ impl Engine {
         });
 
         // php-cgi workers left over from a previous session can't be supervised; replace them.
-        let leftover = engine.kill_untracked_php();
-        if leftover > 0 && engine.nginx_running() {
+        // Nginx and the databases outlive the app (e.g. across an update); PHP workers and
+        // bots are children of the app, so bring them back if the web server is still up.
+        engine.kill_untracked_php();
+        if engine.nginx_running() {
             let _ = engine.start_php_pools();
+        }
+        let resume = engine.layout.tmp().join("resume.json");
+        if let Ok(text) = std::fs::read_to_string(&resume) {
+            let _ = std::fs::remove_file(&resume);
+            let bots: Vec<String> = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("bots").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let e = engine.clone();
+            std::thread::spawn(move || {
+                for id in bots {
+                    let _ = e.bot_start(&id);
+                }
+            });
         }
         Self::spawn_watchdog(Arc::downgrade(&engine));
         if engine.settings().ca_trusted {
@@ -592,7 +609,14 @@ impl Engine {
         if let Some(v) = self.active_version(ComponentKind::Php) {
             set.insert(v);
         }
-        for ov in self.settings.read().unwrap().sites.values() {
+        for ov in self
+            .settings
+            .read()
+            .unwrap()
+            .sites
+            .values()
+            .filter(|o| !o.parked)
+        {
             if let Some(v) = ov.php.as_ref().filter(|v| installed.contains(v)) {
                 set.insert(v.clone());
             }
@@ -763,21 +787,36 @@ include __DIR__ . '/adminer.php';
         {
             php::ensure_ini(&self.layout, &v, false)?;
         }
-        self.apply_config()?;
+        let stats = self.apply_config()?;
         services::nginx_test(&self.layout, &dir)?;
         let sites = self.sites();
-        let php = sites.iter().filter(|s| s.uses_php).count();
+        let parked = sites.iter().filter(|s| s.parked).count();
+        let php = sites.iter().filter(|s| s.uses_php && !s.parked).count();
         self.changed();
-        Ok(format!(
-            "Regenerated {} site configs ({php} PHP, {} static); nginx -t passed{}",
+        let mut msg = format!(
+            "Rewrote {} of {} site configs ({php} PHP, {} static, {parked} parked)",
+            stats.written,
             sites.len(),
-            sites.len() - php,
-            if self.nginx_running() {
-                " and nginx reloaded"
-            } else {
-                ""
-            }
-        ))
+            sites.len() - php - parked
+        );
+        if stats.kept > 0 {
+            msg.push_str(&format!(
+                "; {} kept because they contain a '# tomahawk:keep' line",
+                stats.kept
+            ));
+        }
+        if sites.is_empty() {
+            msg.push_str(&format!(
+                ". No sites found in {}: check the web root in Settings",
+                self.settings().www_dir.display()
+            ));
+        }
+        msg.push_str(if self.nginx_running() {
+            ". nginx -t passed and nginx reloaded."
+        } else {
+            ". nginx -t passed."
+        });
+        Ok(msg)
     }
 
     pub fn hosts_in_sync(&self) -> bool {
@@ -1005,6 +1044,22 @@ include __DIR__ . '/adminer.php';
                 Ok(())
             }
         }
+    }
+
+    /// Before the app is replaced by an update: remember which bots were running and stop
+    /// the processes that belong to the app. Nginx and the databases keep running.
+    pub fn prepare_for_update(&self) -> Result<()> {
+        let running: Vec<String> = self.bots.lock().unwrap().keys().cloned().collect();
+        std::fs::create_dir_all(self.layout.tmp())?;
+        std::fs::write(
+            self.layout.tmp().join("resume.json"),
+            json!({ "bots": running }).to_string(),
+        )?;
+        for id in &running {
+            let _ = self.bot_stop(id);
+        }
+        self.stop_php_pools();
+        Ok(())
     }
 
     pub fn restart(&self, id: &str) -> Result<()> {

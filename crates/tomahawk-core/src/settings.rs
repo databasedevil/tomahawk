@@ -60,6 +60,8 @@ pub struct SiteOverride {
     pub streaming: Option<bool>,
     /// Folders exempt from the default deny list (data, lib, tools, ...).
     pub allow_dirs: Vec<String>,
+    /// Parked: nothing is served and no code runs; every request gets a "parked" page.
+    pub parked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +93,9 @@ pub struct Settings {
 
     /// Start services when Tomahawk opens.
     pub auto_start: bool,
+    /// Check for and install Tomahawk updates when the app starts.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// Optional URL of an in-house catalog.json that adds or replaces download sources.
     pub catalog_url: Option<String>,
     /// Use a Git found on PATH instead of the bundled MinGit when both exist.
@@ -111,6 +116,10 @@ pub struct Settings {
     /// Missing in files from 0.1, so it reads as 0 there.
     #[serde(default)]
     pub settings_version: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Current `settings_version`.
@@ -159,6 +168,7 @@ impl Settings {
             adminer: false,
             phpmyadmin: false,
             auto_start: false,
+            auto_update: true,
             catalog_url: None,
             prefer_system_git: true,
             ca_trusted: false,

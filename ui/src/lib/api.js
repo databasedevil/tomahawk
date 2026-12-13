@@ -68,6 +68,8 @@ export const api = {
   appInfo: () => call("app_info"),
   setRoot: (path) => call("set_root", { path }),
   restartApp: () => call("restart_app"),
+  updateCheck: () => call("update_check"),
+  updateInstall: () => call("update_install"),
   pickFile: (filterName, extensions) => call("pick_file", { filterName: filterName ?? null, extensions: extensions ?? null }),
   // TomaCord
   bots: () => call("bots"),

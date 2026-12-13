@@ -27,6 +27,8 @@ pub struct Site {
     pub streaming: bool,
     /// Folders exempt from the default deny list.
     pub allow_dirs: Vec<String>,
+    /// Parked: nothing is served and no code runs.
+    pub parked: bool,
     pub url: String,
 }
 
@@ -172,6 +174,7 @@ pub fn build(
         front_controller,
         streaming: ov.streaming.unwrap_or(false),
         allow_dirs: ov.allow_dirs.clone(),
+        parked: ov.parked,
         url,
     }
 }

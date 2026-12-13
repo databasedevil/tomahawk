@@ -9,6 +9,14 @@
   let info = $state(null);
   let gitVersion = $state("");
   let newRoot = $state("");
+  let upd = $state(null); // result of a check
+  async function checkUpdates() {
+    upd = await act("updcheck", api.updateCheck);
+    if (upd && !upd.available) toast(`Tomahawk ${upd.current} is the latest version`, "ok");
+  }
+  async function installUpdate() {
+    await act("updinstall", api.updateInstall).catch(() => {});
+  }
 
   onMount(async () => {
     draft = structuredClone($state.snapshot(app.settings));
@@ -40,7 +48,7 @@
 
 <div class="page">
   <div class="page-head">
-    <div><h1>Settings</h1><p>Tomahawk {info?.version ?? ""}</p></div>
+    <div><h1>Settings</h1><p>Tomahawk {info?.version ?? ""} · by DigitalSerpent</p></div>
     <div class="spacer"></div>
     {#if dirty}<button class="btn ghost" onclick={() => (draft = structuredClone($state.snapshot(app.settings)))}>Discard</button>{/if}
     <button class="btn primary" disabled={!dirty || app.busy.settings} onclick={save}>Save changes</button>
@@ -104,6 +112,23 @@
       </div>
     </div>
 
+    <div class="section-title">Updates</div>
+    <div class="card panel">
+      <div class="set">
+        <div><b>Update automatically</b><p class="faint">When Tomahawk starts, it checks for a new version and installs it. Sites and databases keep running while it reopens; bots and PHP workers restart by themselves.</p></div>
+        <Toggle checked={draft.auto_update} label="Update automatically" onchange={(v) => (draft.auto_update = v)} />
+      </div>
+      <div class="set">
+        <div><b>Tomahawk {info?.version ?? ""}</b>
+          <p class="faint">{#if upd?.available}Version {upd.available} is available{upd.notes ? `: ${upd.notes}` : "."}{:else if upd}You have the latest version.{:else}Updates are signed and downloaded from DigitalSerpent's release page.{/if}</p></div>
+        {#if upd?.available}
+          <button class="btn primary" disabled={app.busy.updinstall} onclick={installUpdate}><Icon name="download" size={14} /> Install {upd.available}</button>
+        {:else}
+          <button class="btn" disabled={app.busy.updcheck} onclick={checkUpdates}><Icon name="refresh" size={14} /> {app.busy.updcheck ? "Checking…" : "Check for updates"}</button>
+        {/if}
+      </div>
+    </div>
+
     <div class="section-title">Advanced</div>
     <div class="card panel">
       <div class="set">
@@ -116,6 +141,7 @@
           <button class="btn" disabled={!newRoot || newRoot === info?.root} onclick={applyRoot}>Apply</button></div>
       </div>
     </div>
+    <p class="about faint">Tomahawk is made by <b>DigitalSerpent</b>. The servers it runs (Nginx, PHP, PostgreSQL, MariaDB, MySQL, Node.js) are downloaded from their own projects under their own licenses.</p>
   {/if}
 </div>
 
@@ -127,5 +153,6 @@
   .ctl { width: 420px; }
   .ctl.short { width: 220px; }
   .small { font-size: 12.5px; }
+  .about { font-size: 12.5px; margin: 22px 0 0; text-align: center; }
   .field { display: grid; gap: 3px; font-size: 12px; color: var(--text-3); }
 </style>

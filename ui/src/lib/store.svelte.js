@@ -12,6 +12,7 @@ export const app = $state({
   toasts: [],
   history: {}, // service id -> [cpu samples]
   systemHistory: [],
+  update: null, // { state, version, done, total, message }
 });
 
 const HISTORY = 40;
@@ -90,5 +91,12 @@ export function startPolling() {
     }
   });
   on("log", (p) => toast(p.message, "info", 7000));
+  on("update-status", (p) => {
+    if (p.state === "error") {
+      app.update = null;
+      toast(p.message, "error", 9000);
+    } else app.update = { ...(app.update || {}), ...p };
+  });
+  on("update-progress", (p) => (app.update = { ...(app.update || {}), ...p }));
   on("hosts-out-of-sync", () => refreshOverview());
 }

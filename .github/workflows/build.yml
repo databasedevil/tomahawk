@@ -1,5 +1,14 @@
 name: Build Windows installer
 
+# Every push builds an installer (Actions → artifact). Pushing a tag like v0.4.0 also
+# publishes a signed release to the public databasedevil/tomahawk-releases repo, which
+# is where installed copies of Tomahawk look for updates.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   TAURI_SIGNING_PRIVATE_KEY           contents of the updater private key (required for releases)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (leave unset if it has none)
+#   RELEASES_TOKEN                      fine-grained token with Contents: read & write on tomahawk-releases
+
 on:
   push:
     branches: [main]
@@ -14,9 +23,15 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RELEASES_REPO: databasedevil/tomahawk-releases
+
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,8 +53,27 @@ jobs:
       - name: Test TomaCord runtime
         run: node crates/tomahawk-core/tomacord/test/runtime.test.js
 
+      - name: Use the tag as the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $conf.version = $v
+          $conf | ConvertTo-Json -Depth 20 | Set-Content src-tauri/tauri.conf.json -Encoding utf8
+          echo "Building version $v"
+
       - name: Build installer
-        run: npm run tauri build -- --bundles nsis
+        shell: pwsh
+        run: |
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            # Signed update files (.sig) are only made when the key is available.
+            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content updater-build.json -Encoding utf8
+            npm run tauri build -- --bundles nsis --config updater-build.json
+          } else {
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set: building without update signatures."
+            npm run tauri build -- --bundles nsis
+          }
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
@@ -48,9 +82,26 @@ jobs:
           path: target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
-      - name: Publish release (tags only)
+      - name: Publish release and update info
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: target/release/bundle/nsis/*.exe
-          generate_release_notes: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if (-not $env:GH_TOKEN) { throw "RELEASES_TOKEN is not set, so the release can't be published." }
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "TAURI_SIGNING_PRIVATE_KEY is not set, so the update can't be signed." }
+          $tag = "${{ github.ref_name }}"
+          $v = $tag.TrimStart('v')
+          $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $sig = Get-Content "$($exe.FullName).sig" -Raw
+          $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not $notes) { $notes = "Tomahawk $v" }
+          $url = "https://github.com/$env:RELEASES_REPO/releases/download/$tag/$($exe.Name)"
+          $latest = [ordered]@{
+            version = $v
+            notes = $notes
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{ "windows-x86_64" = [ordered]@{ signature = $sig.Trim(); url = $url } }
+          }
+          $latest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          gh release create $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes

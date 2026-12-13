@@ -32,6 +32,10 @@
     const ov = { ...(app.settings.sites[site.name] || {}), php: version || null };
     await act(`php-${site.name}`, () => api.updateSite(site.name, ov), `${site.domain} now runs PHP ${version ? minor(version) : "default"}`);
   }
+  async function setParked(site, parked) {
+    const ov = { ...(app.settings.sites[site.name] || {}), parked };
+    await act(`park-${site.name}`, () => api.updateSite(site.name, ov), parked ? `${site.domain} is parked: nothing is served and no code runs` : `${site.domain} is live again`);
+  }
   async function setHttps(site, on) {
     const ov = { ...(app.settings.sites[site.name] || {}), https: on };
     await act(`https-${site.name}`, () => api.updateSite(site.name, ov));
@@ -128,11 +132,11 @@
   <div class="list">
     {#each shown as site (site.name)}
       {@const g = git[site.name]}
-      <div class="card site">
+      <div class="card site" class:parked={site.parked}>
         <div class="main">
           <div class="title row">
             <b>{site.name}</b>
-            <span class="pill">{site.framework}</span>
+            {#if site.parked}<span class="pill warn">Parked</span>{:else}<span class="pill">{site.framework}</span>{/if}
             {#if site.https}<span class="pill ok" title="HTTPS"><Icon name="lock" size={11} /> HTTPS</span>{/if}
           </div>
           <button class="link" onclick={() => api.openUrl(site.url)}>{site.url} <Icon name="external" size={12} /></button>
@@ -142,7 +146,7 @@
         <div class="col php">
           <span class="faint lbl">PHP</span>
           {#if site.uses_php}
-            <select value={site.php_is_default ? "" : site.php} disabled={!phpVersions.length || app.busy[`php-${site.name}`]}
+            <select value={site.php_is_default ? "" : site.php} disabled={site.parked || !phpVersions.length || app.busy[`php-${site.name}`]}
               onchange={(e) => setPhp(site, e.currentTarget.value)}>
               <option value="">Default{app.settings?.php_default ? ` (${minor(app.settings.php_default)})` : ""}</option>
               {#each phpVersions as v}<option value={v}>PHP {v}</option>{/each}
@@ -154,7 +158,7 @@
 
         <div class="col https">
           <span class="faint lbl">HTTPS</span>
-          <Toggle checked={site.https} label="HTTPS for {site.name}" disabled={app.busy[`https-${site.name}`]} onchange={(v) => setHttps(site, v)} />
+          <Toggle checked={site.https} label="HTTPS for {site.name}" disabled={site.parked || app.busy[`https-${site.name}`]} onchange={(v) => setHttps(site, v)} />
         </div>
 
         <div class="col gitcol">
@@ -184,6 +188,9 @@
             </button>
             <button class="icon-btn" title="Fetch (check for updates)" onclick={() => fetchSite(site)}><Icon name="refresh" size={15} /></button>
           {/if}
+          <button class="icon-btn park" class:on={site.parked} disabled={app.busy[`park-${site.name}`]}
+            title={site.parked ? "Unpark: serve this site again" : "Park: serve nothing and run no code"} onclick={() => setParked(site, !site.parked)}>
+            <Icon name={site.parked ? "play" : "stop"} size={15} /></button>
           <button class="icon-btn" title="Open folder" onclick={() => api.openPath(site.path)}><Icon name="folder" size={16} /></button>
           <button class="icon-btn" title="Terminal with this site's PHP, Node and Composer" onclick={() => api.openTerminal(site.name).catch((e) => toast(String(e), "error"))}><Icon name="terminal" size={16} /></button>
           <button class="icon-btn" title="Site settings" onclick={() => openSettings(site)}><Icon name="settings" size={16} /></button>
@@ -268,6 +275,9 @@
   .list { display: grid; gap: 8px; }
   .site { display: grid; grid-template-columns: minmax(220px, 1.4fr) 150px 64px minmax(200px, 1.3fr) 190px; gap: 18px; align-items: center; padding: 14px 14px 14px 18px; }
   .main { display: grid; gap: 2px; min-width: 0; }
+  .site.parked { opacity: .62; border-style: dashed; }
+  .site.parked:hover { opacity: 1; }
+  .park.on { color: var(--ok); }
   .title b { font-size: 15px; }
   .link { border: none; background: none; padding: 0; color: var(--accent-2); cursor: pointer; display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 13px; }
   .link:hover { text-decoration: underline; }

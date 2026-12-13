@@ -28,7 +28,8 @@ const state = {
     prefer_system_git: true,
     ca_trusted: true,
     path_integration: true,
-    sites: { legacy: { php: "8.2.29", https: null, docroot: null } },
+    auto_update: true,
+    sites: { legacy: { php: "8.2.29", https: null, docroot: null }, docs: { parked: true } },
   },
   bots: [
     { id: "helper", name: "Helper", kind: "tomacord", path: "C:\\Tomahawk\\bots\\helper", running: true, state: "connected", detail: "Helper#4821",
@@ -61,7 +62,7 @@ const state = {
   sites: [
     site("acme-store", "Laravel", "public", true),
     site("blog", "WordPress", "", true),
-    site("docs", "Static", "", false),
+    { ...site("docs", "Static", "", false), parked: true },
     site("legacy", "PHP", "", true, "8.2.29"),
     site("marketing", "Craft CMS", "web", true),
   ],
@@ -186,6 +187,7 @@ export async function mock(cmd, args) {
     case "log_files": return ["nginx-error.log", "php-8.4.15.log", "postgres.log"];
     case "log_tail": return `2026/12/13 10:02:11 [notice] 4120#2212: signal process started\n2026/12/13 10:02:12 [notice] using inherited sockets\n(demo log: ${args.name})`;
     case "app_info": return { version: "0.1.0", root: "C:\\Tomahawk", rootOverride: null };
+    case "update_check": await wait(600); return { current: "0.4.0", available: "0.4.1", notes: "Faster site configs and bug fixes.", date: "2026-12-14" };
     case "bots": return structuredClone(state.bots);
     case "bot_manifest": return structuredClone({ ...state.manifest, name: state.bots.find((b) => b.id === args.id)?.name ?? "Bot" });
     case "bot_save_manifest": state.manifest = args.manifest; await wait(300); return args.manifest;
