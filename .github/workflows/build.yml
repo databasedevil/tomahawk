@@ -110,4 +110,12 @@ jobs:
           }
           $latest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
           $env:GH_TOKEN = $env:RELEASES_TOKEN
-          gh release create $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes
+          gh release view $tag --repo $env:RELEASES_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # A release with this tag already exists there (e.g. made by hand): replace its files.
+            gh release upload $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --clobber
+            gh release edit $tag --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes --latest
+          } else {
+            gh release create $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes --latest
+          }
+          $global:LASTEXITCODE = 0
