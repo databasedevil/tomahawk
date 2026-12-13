@@ -18,9 +18,41 @@ pub struct Site {
     pub php_is_default: bool,
     pub https: bool,
     pub is_git: bool,
-    /// Uses PHP (has an index.php in its docroot or is a known PHP framework).
+    /// Uses PHP: any .php file in the web root or one folder below it.
     pub uses_php: bool,
+    /// Has index.php in the web root, so unknown paths go to it (Laravel,
+    /// WordPress...). Sites with index.html + api.php don't get this fallback.
+    pub front_controller: bool,
+    /// PHP output is streamed (no nginx buffering).
+    pub streaming: bool,
+    /// Folders exempt from the default deny list.
+    pub allow_dirs: Vec<String>,
     pub url: String,
+}
+
+/// True if `dir` or any folder directly inside it holds a .php file.
+pub fn has_php_files(dir: &Path) -> bool {
+    let is_php = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("php"));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut subdirs = Vec::new();
+    for e in entries.filter_map(Result::ok) {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_file() && is_php(&p) => return true,
+            Ok(t) if t.is_dir() => subdirs.push(p),
+            _ => {}
+        }
+    }
+    subdirs.iter().any(|d| {
+        std::fs::read_dir(d)
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .any(|e| e.file_type().is_ok_and(|t| t.is_file()) && is_php(&e.path()))
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// Sub-folders commonly used as the public web root, checked in order.
@@ -77,8 +109,12 @@ pub fn scan(settings: &Settings, default_php: Option<&str>, installed_php: &[Str
             continue;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        // Hidden folders and names with no usable hostname characters are skipped.
-        if name.starts_with('.') || crate::util::sanitize_site_name(&name).is_empty() {
+        // Hidden folders, "_"-prefixed folders (such as _shared) and names with no
+        // usable hostname characters are not sites.
+        if name.starts_with('.')
+            || name.starts_with('_')
+            || crate::util::sanitize_site_name(&name).is_empty()
+        {
             continue;
         }
         out.push(build(settings, &name, &path, default_php, installed_php));
@@ -104,8 +140,13 @@ pub fn build(
         },
     };
     let framework = detect_framework(path);
-    let uses_php =
-        framework != "Static" && framework != "Node" || docroot.join("index.php").exists();
+    let front_controller = docroot.join("index.php").is_file();
+    let uses_php = front_controller || has_php_files(&docroot);
+    let framework = if framework == "Static" && uses_php {
+        "PHP"
+    } else {
+        framework
+    };
     // A site pinned to a PHP version that was later uninstalled falls back to the default.
     let pinned = ov.php.filter(|v| installed_php.contains(v));
     let php = pinned.clone().or_else(|| default_php.map(str::to_string));
@@ -128,6 +169,9 @@ pub fn build(
         php,
         https,
         uses_php,
+        front_controller,
+        streaming: ov.streaming.unwrap_or(false),
+        allow_dirs: ov.allow_dirs.clone(),
         url,
     }
 }

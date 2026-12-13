@@ -158,6 +158,7 @@ export async function mock(cmd, args) {
     case "log_files": return ["nginx-error.log", "php-8.4.15.log", "postgres.log"];
     case "log_tail": return `2026/12/13 10:02:11 [notice] 4120#2212: signal process started\n2026/12/13 10:02:12 [notice] using inherited sockets\n(demo log: ${args.name})`;
     case "app_info": return { version: "0.1.0", root: "C:\\Tomahawk", rootOverride: null };
+    case "regenerate": await wait(500); return "Regenerated 5 site configs (4 PHP, 1 static); nginx -t passed and nginx reloaded";
     case "site_setup_commands": return ["composer install", "npm install"];
     case "create_site": {
       const s = site(args.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"), args.gitUrl ? "PHP" : "PHP", "", !!args.gitUrl);

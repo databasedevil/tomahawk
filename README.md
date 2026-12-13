@@ -60,6 +60,27 @@ C:\Tomahawk
 
 To hand-tune a site's Nginx config, add the line `# tomahawk:keep` to its file in `etc\nginx\sites\`.
 
+## How site configs are generated
+
+- **PHP or static:** a site counts as PHP if any `.php` file is in its web root or one folder below. Sites with
+  `index.php` route unknown paths to it (front controller). Sites with `index.html` plus scripts such as `api.php`
+  serve files directly, with `/about` → `about.html`. Static sites never execute or serve `.php` files.
+- **`.htaccess` deny rules are translated:** `Require all denied` / `Deny from all` in `X/.htaccess` blocks `/X/`;
+  denying `<Files>` / `<FilesMatch>` blocks, `RewriteRule … - [F]` and `RedirectMatch 403/404` become regex blocks.
+- **Default deny list on every site:** the folders `data lib tools jobs tmp sessions config quarantine logs vendor`,
+  files ending in `.sqlite .sqlite3 .db .sql .bak .log .ini .lock .env`, `composer.json/lock` and
+  `package(-lock).json`. A site that really serves one of those folders can opt out in its settings (*Allowed folders*)
+  or with a `# tomahawk:allow <dir>` line in its config file, which is kept when configs are regenerated.
+- All deny rules come before the PHP location, match case-insensitively, and return 404.
+- **Shared folder:** if `www\_shared` exists, every site serves it at `/_shared/` (its PHP runs with the default
+  PHP), except `/_shared/mirror-data/`. Folders starting with `_` are never sites themselves.
+- **Streaming:** turn on *Stream PHP output* in a site's settings (or add `# tomahawk:stream`) to disable nginx
+  buffering and gzip for its PHP responses. Tomahawk's `php.ini` sets `output_buffering = Off`.
+- **PHP workers:** 8 php-cgi workers per PHP version by default; each restarts after 500 requests.
+
+Use **Sites → Regenerate configs** after changing files such as `.htaccess`: it rewrites every config, runs
+`nginx -t`, and reloads nginx.
+
 ## In-house download catalog
 
 By default, components come from their official sources (windows.php.net, nodejs.org, the MariaDB REST API,

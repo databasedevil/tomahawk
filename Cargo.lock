@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "tomahawk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -4196,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "tomahawk-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rcgen",

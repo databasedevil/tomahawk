@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod engine;
 pub mod git;
 pub mod hosts;
+pub mod htaccess;
 pub mod install;
 pub mod layout;
 pub mod monitor;

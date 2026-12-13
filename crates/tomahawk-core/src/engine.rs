@@ -121,6 +121,10 @@ impl Engine {
             let _ = engine.start_php_pools();
         }
         Self::spawn_watchdog(Arc::downgrade(&engine));
+        if engine.settings().ca_trusted {
+            // Older installs trusted the CA before Tomahawk configured Firefox.
+            let _ = tls::firefox_for_current_user();
+        }
         Ok(engine)
     }
 
@@ -740,6 +744,36 @@ include __DIR__ . '/adminer.php';
         Ok(())
     }
 
+    /// Rewrite every generated config, check it with `nginx -t`, and reload
+    /// nginx if it is running. Returns a short summary.
+    pub fn regenerate(&self) -> Result<String> {
+        let dir = self
+            .nginx_dir()
+            .ok_or_else(|| anyhow!("install Nginx first (Components)"))?;
+        for v in self
+            .installed()
+            .remove(&ComponentKind::Php)
+            .unwrap_or_default()
+        {
+            php::ensure_ini(&self.layout, &v, false)?;
+        }
+        self.apply_config()?;
+        services::nginx_test(&self.layout, &dir)?;
+        let sites = self.sites();
+        let php = sites.iter().filter(|s| s.uses_php).count();
+        self.changed();
+        Ok(format!(
+            "Regenerated {} site configs ({php} PHP, {} static); nginx -t passed{}",
+            sites.len(),
+            sites.len() - php,
+            if self.nginx_running() {
+                " and nginx reloaded"
+            } else {
+                ""
+            }
+        ))
+    }
+
     pub fn hosts_in_sync(&self) -> bool {
         let s = self.settings();
         let mut domains: Vec<String> = self.sites().iter().map(|x| x.domain.clone()).collect();
@@ -860,7 +894,7 @@ include __DIR__ . '/adminer.php';
     /// Restart php-cgi workers that exit (crash, or a fatal error in a request).
     fn spawn_watchdog(engine: Weak<Engine>) {
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(1));
             let Some(e) = engine.upgrade() else { break };
             let desired = e.desired.lock().unwrap().php.clone();
             let mut restarted = 0;

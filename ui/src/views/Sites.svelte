@@ -65,12 +65,24 @@
     newSite = { name: "", gitUrl: "", branch: "" };
   }
   async function openSettings(site) {
-    editing = { site, docroot: app.settings.sites[site.name]?.docroot ?? "", branch: git[site.name]?.branch ?? "" };
+    const ov = app.settings.sites[site.name] || {};
+    editing = {
+      site,
+      docroot: ov.docroot ?? "",
+      branch: git[site.name]?.branch ?? "",
+      streaming: !!ov.streaming,
+      allow: (ov.allow_dirs || []).join(", "),
+    };
     branches = site.is_git ? await api.gitBranches(site.name).catch(() => []) : [];
   }
   async function saveSettings() {
-    const { site, docroot, branch } = editing;
-    const ov = { ...(app.settings.sites[site.name] || {}), docroot: docroot.trim() || null };
+    const { site, docroot, branch, streaming, allow } = editing;
+    const ov = {
+      ...(app.settings.sites[site.name] || {}),
+      docroot: docroot.trim() || null,
+      streaming: streaming || null,
+      allow_dirs: allow.split(/[\s,]+/).map((d) => d.replace(/^\/+|\/+$/g, "")).filter(Boolean),
+    };
     await act(`cfg-${site.name}`, () => api.updateSite(site.name, ov));
     if (site.is_git && branch && branch !== git[site.name]?.branch) {
       await act(`cfg-${site.name}`, () => api.gitCheckout(site.name, branch), `${site.name} switched to ${branch}`);
@@ -95,6 +107,8 @@
     {#if gitSites.length > 1}
       <button class="btn" disabled={app.busy["pull-all"]} onclick={pullAll}><Icon name="pull" size={15} /> Pull all ({gitSites.length})</button>
     {/if}
+    <button class="btn" disabled={app.busy.regen} title="Rewrite every site's Nginx config, test it and reload"
+      onclick={() => act("regen", api.regenerate, (m) => m)}><Icon name="refresh" size={15} /> Regenerate configs</button>
     <button class="btn primary" onclick={() => (showNew = true)}><Icon name="plus" size={15} /> New site</button>
   </div>
 
@@ -207,6 +221,17 @@
       <input bind:value={editing.docroot} placeholder={editing.site.docroot_auto ? `auto: ${editing.site.docroot.slice(editing.site.path.length + 1) || "(site folder)"}` : ""} />
       <small>Sub-folder Nginx serves, e.g. <code>public</code>. Leave empty to detect it automatically.</small>
     </label>
+    {#if editing.site.uses_php}
+      <div class="row toggle-row">
+        <div><b>Stream PHP output</b><br /><small class="faint">For chat or live-progress endpoints: replies reach the browser as PHP flushes them instead of all at once.</small></div>
+        <span class="spacer"></span>
+        <Toggle checked={editing.streaming} label="Stream PHP output" onchange={(v) => (editing.streaming = v)} />
+      </div>
+    {/if}
+    <label class="field">Allowed folders <span class="faint">(optional)</span>
+      <input bind:value={editing.allow} placeholder="e.g. tools, data" />
+      <small>Folders blocked by default: data, lib, tools, jobs, tmp, sessions, config, quarantine, logs, vendor. List any this site really serves files from. Rules from the site's .htaccess files still apply.</small>
+    </label>
     {#if editing.site.is_git && branches.length}
       <label class="field">Branch
         <select bind:value={editing.branch}>{#each branches as b}<option value={b}>{b}</option>{/each}</select>
@@ -257,4 +282,5 @@
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
   .cmds { margin: 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
   .field { display: grid; gap: 4px; }
+  .toggle-row { gap: 16px; font-size: 13px; }
 </style>

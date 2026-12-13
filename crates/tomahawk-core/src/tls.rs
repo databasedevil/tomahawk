@@ -118,6 +118,7 @@ pub fn trust_ca(layout: &Layout) -> Result<()> {
                 .arg(&ca),
         )
         .context("Windows did not add the certificate (the prompt may have been declined)")?;
+        let _ = firefox_for_current_user();
         Ok(())
     }
     #[cfg(not(windows))]
@@ -127,6 +128,49 @@ pub fn trust_ca(layout: &Layout) -> Result<()> {
             ca_cert_path(layout).display()
         )
     }
+}
+
+const FIREFOX_PREF: &str = "user_pref(\"security.enterprise_roots.enabled\", true);";
+
+/// Firefox keeps its own certificate store. Setting `security.enterprise_roots.enabled`
+/// in each profile's user.js makes it trust certificates from the Windows store,
+/// including Tomahawk's CA. Takes effect when Firefox restarts. Returns the number
+/// of profiles changed.
+pub fn firefox_use_windows_roots(profiles_dir: &std::path::Path) -> Result<usize> {
+    let mut changed = 0;
+    for e in std::fs::read_dir(profiles_dir)?.filter_map(Result::ok) {
+        if !e.path().join("prefs.js").exists() {
+            continue;
+        }
+        let user_js = e.path().join("user.js");
+        let current = std::fs::read_to_string(&user_js).unwrap_or_default();
+        if current.contains("security.enterprise_roots.enabled") {
+            continue;
+        }
+        let mut text = current;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("// Added by Tomahawk: trust certificates from the Windows store (local HTTPS sites).\n");
+        text.push_str(FIREFOX_PREF);
+        text.push('\n');
+        std::fs::write(&user_js, text)?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// Apply [`firefox_use_windows_roots`] to the current Windows user's Firefox profiles.
+pub fn firefox_for_current_user() -> Result<usize> {
+    let appdata = std::env::var_os("APPDATA").ok_or_else(|| anyhow::anyhow!("APPDATA not set"))?;
+    let dir = std::path::Path::new(&appdata)
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles");
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    firefox_use_windows_roots(&dir)
 }
 
 /// Remove the CA from the Windows user store.
@@ -152,6 +196,20 @@ pub fn untrust_ca(layout: &Layout) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firefox_profiles_get_pref_once() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("abc.default-release");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("prefs.js"), "").unwrap();
+        std::fs::create_dir_all(t.path().join("not-a-profile")).unwrap();
+        assert_eq!(firefox_use_windows_roots(t.path()).unwrap(), 1);
+        assert_eq!(firefox_use_windows_roots(t.path()).unwrap(), 0);
+        assert!(std::fs::read_to_string(p.join("user.js"))
+            .unwrap()
+            .contains("enterprise_roots.enabled\", true"));
+    }
 
     #[test]
     fn issues_site_cert_signed_by_ca() {

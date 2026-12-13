@@ -106,6 +106,8 @@ pub fn nginx_stop(layout: &Layout, dir: &Path) -> Result<()> {
 
 // ------------------------------------------------------------------ PHP
 
+pub const PHP_MAX_REQUESTS: &str = "500";
+
 pub fn php_cgi_exe(layout: &Layout, version: &str) -> PathBuf {
     crate::php::php_dir(layout, version).join(exe("php-cgi"))
 }
@@ -125,7 +127,9 @@ pub fn php_worker_start(layout: &Layout, version: &str, port: u16) -> Result<Chi
         .arg(format!("127.0.0.1:{port}"))
         .arg("-c")
         .arg(&ini)
-        .env("PHP_FCGI_MAX_REQUESTS", "0")
+        // Each worker exits after this many requests (bounding memory leaks);
+        // Tomahawk's watchdog starts a replacement on the same port within a second.
+        .env("PHP_FCGI_MAX_REQUESTS", PHP_MAX_REQUESTS)
         .env("PATH", std::env::join_paths(paths)?)
         .stdin(Stdio::null())
         .stdout(o)

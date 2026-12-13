@@ -205,6 +205,11 @@ async fn sync_hosts(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn regenerate(state: State<'_, AppState>) -> CmdResult<String> {
+    blocking(&state, |e| e.regenerate()).await
+}
+
+#[tauri::command]
 async fn reset_php_ini(state: State<'_, AppState>, version: String) -> CmdResult<String> {
     blocking(&state, move |e| Ok(e.reset_php_ini(&version)?.display().to_string())).await
 }
@@ -411,6 +416,7 @@ pub fn run() {
             stop_all,
             trust_ca,
             sync_hosts,
+            regenerate,
             reset_php_ini,
             edit_php_ini,
             open_terminal,

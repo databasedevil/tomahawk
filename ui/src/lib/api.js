@@ -56,6 +56,7 @@ export const api = {
   stopAll: () => call("stop_all"),
   trustCa: () => call("trust_ca"),
   syncHosts: () => call("sync_hosts"),
+  regenerate: () => call("regenerate"),
   resetPhpIni: (version) => call("reset_php_ini", { version }),
   editPhpIni: (version) => call("edit_php_ini", { version }),
   openTerminal: (site) => call("open_terminal", { site: site ?? null }),

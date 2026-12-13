@@ -55,6 +55,11 @@ pub struct SiteOverride {
     pub https: Option<bool>,
     /// Sub-folder to serve, e.g. "public" (None = auto-detect).
     pub docroot: Option<String>,
+    /// Stream PHP output as it is produced (turns off nginx buffering and gzip
+    /// for PHP responses). Needed for chat/SSE-style endpoints.
+    pub streaming: Option<bool>,
+    /// Folders exempt from the default deny list (data, lib, tools, ...).
+    pub allow_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,7 +101,17 @@ pub struct Settings {
     pub path_integration: bool,
 
     pub sites: BTreeMap<String, SiteOverride>,
+
+    /// Folder served at /_shared/ on every site (None = `<www>\\_shared` if it exists).
+    pub shared_dir: Option<PathBuf>,
+    /// Settings format version, for one-time upgrades of older settings files.
+    /// Missing in files from 0.1, so it reads as 0 there.
+    #[serde(default)]
+    pub settings_version: u32,
 }
+
+/// Current `settings_version`.
+pub const SETTINGS_VERSION: u32 = 2;
 
 impl Settings {
     pub fn defaults_for(root: &Path) -> Self {
@@ -133,7 +148,7 @@ impl Settings {
             https_default: true,
             nginx_version: None,
             php_default: None,
-            php_workers: 4,
+            php_workers: 8,
             php_base_port: 9100,
             node_version: None,
             primary_db: DbEngine::Postgres,
@@ -146,7 +161,18 @@ impl Settings {
             ca_trusted: false,
             path_integration: false,
             sites: BTreeMap::new(),
+            shared_dir: None,
+            settings_version: SETTINGS_VERSION,
         }
+    }
+
+    /// The folder served at /_shared/ on every site, if any.
+    pub fn shared_folder(&self) -> Option<PathBuf> {
+        self.shared_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| Some(self.www_dir.join("_shared")))
+            .filter(|p| p.is_dir())
     }
 
     pub fn db(&self, engine: DbEngine) -> DbConfig {
@@ -171,6 +197,13 @@ impl Settings {
             if s.www_dir.as_os_str().is_empty() {
                 s.www_dir = root.join("www");
             }
+            if s.settings_version < 2 {
+                // 0.1 defaulted to 4 PHP workers, which long-running requests could exhaust.
+                if s.php_workers <= 4 {
+                    s.php_workers = 8;
+                }
+                s.settings_version = SETTINGS_VERSION;
+            }
             Ok(s)
         } else {
             Ok(Self::defaults_for(root))
@@ -194,3 +227,22 @@ impl Default for Settings {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_get_more_php_workers() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("tomahawk.json");
+        std::fs::write(&f, r#"{"php_workers": 4, "tld": "test"}"#).unwrap();
+        let s = Settings::load_or_default(&f, t.path()).unwrap();
+        assert_eq!((s.php_workers, s.settings_version), (8, SETTINGS_VERSION));
+        std::fs::write(&f, r#"{"php_workers": 4, "settings_version": 2}"#).unwrap();
+        assert_eq!(
+            Settings::load_or_default(&f, t.path()).unwrap().php_workers,
+            4,
+            "a deliberate 4 is kept"
+        );
+    }
+}
