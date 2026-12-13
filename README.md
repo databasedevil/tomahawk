@@ -58,9 +58,10 @@ Updates are published to the public `databasedevil/tomahawk-releases` repository
 `latest.json` only; the source stays private) and are signed: Tomahawk only installs files signed with
 the project's updater key.
 
-**To release a version:** push a tag such as `v0.4.0` (`git tag -a v0.4.0 -m "What changed"` then
-`git push origin v0.4.0`). The build uses the tag as the version number, signs the installer and publishes
-it with the tag message as release notes. Each new tag must be a higher version than the last.
+**To release a version:** on github.com open this repo's **Releases → Draft a new release**, type a new tag
+such as `v0.4.1` (“Create new tag on publish”, target `main`), write the notes and publish. Pushing a tag
+from git works too. The build uses the tag as the version number, signs the installer and publishes it to
+`tomahawk-releases` with those notes (about 10–15 minutes). Each new tag must be a higher version than the last.
 
 ## Parking sites
 

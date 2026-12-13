@@ -86,15 +86,20 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if (-not $env:GH_TOKEN) { throw "RELEASES_TOKEN is not set, so the release can't be published." }
+          if (-not $env:RELEASES_TOKEN) { throw "RELEASES_TOKEN is not set, so the release can't be published." }
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "TAURI_SIGNING_PRIVATE_KEY is not set, so the update can't be signed." }
           $tag = "${{ github.ref_name }}"
           $v = $tag.TrimStart('v')
           $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           $sig = Get-Content "$($exe.FullName).sig" -Raw
-          $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          # Release notes: the text of a GitHub release for this tag in this repo (if one was
+          # created on github.com), otherwise the tag's message.
+          $notes = ""
+          try { $notes = (gh release view $tag --repo "${{ github.repository }}" --json body -q .body 2>$null | Out-String).Trim() } catch {}
+          if (-not $notes) { $notes = (git tag -l --format='%(contents)' $tag | Out-String).Trim() }
           if (-not $notes) { $notes = "Tomahawk $v" }
           $url = "https://github.com/$env:RELEASES_REPO/releases/download/$tag/$($exe.Name)"
           $latest = [ordered]@{
@@ -104,4 +109,5 @@ jobs:
             platforms = [ordered]@{ "windows-x86_64" = [ordered]@{ signature = $sig.Trim(); url = $url } }
           }
           $latest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          $env:GH_TOKEN = $env:RELEASES_TOKEN
           gh release create $tag $exe.FullName latest.json --repo $env:RELEASES_REPO --title "Tomahawk $v" --notes $notes
