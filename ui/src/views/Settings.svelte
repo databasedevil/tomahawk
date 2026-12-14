@@ -83,6 +83,27 @@
           <label class="field">HTTPS<input type="number" bind:value={draft.https_port} /></label>
         </div>
       </div>
+      <div class="set stack">
+        <div><b>Path-mode host names</b>
+          <p class="faint">Off unless you add a name. Each one serves every site at <code>http(s)://name/&lt;folder&gt;/</code>, like XAMPP's <code>localhost/&lt;folder&gt;</code>, with the same deny rules, rewrites, headers and PHP settings as the site's <code>.{draft.tld}</code> address.</p>
+          <p class="warnline"><Icon name="alert" size={13} /> Every site in the web root becomes reachable under that one name, from any device that can reach this PC on it. Only use names on networks you trust, such as your LAN or tailnet.</p></div>
+        <div class="hosts">
+          {#each draft.path_hosts ?? [] as h, idx}
+            <div class="hostrow">
+              <input class="mono" bind:value={h.hostname} placeholder="e.g. mypc.tailnet-name.ts.net" aria-label="Host name" />
+              <label class="row proxy" title="On when another program terminates HTTPS and forwards plain HTTP here (tailscale serve, a reverse proxy). PHP is then told the request is HTTPS.">
+                <Toggle checked={h.behind_https_proxy} label="Behind HTTPS proxy" onchange={(v) => (h.behind_https_proxy = v)} /> Behind HTTPS proxy</label>
+              <button class="icon-btn" title="Remove" onclick={() => draft.path_hosts.splice(idx, 1)}><Icon name="x" size={14} /></button>
+            </div>
+          {/each}
+          <button class="btn sm add" onclick={() => (draft.path_hosts = [...(draft.path_hosts ?? []), { hostname: "", behind_https_proxy: false }])}><Icon name="plus" size={13} /> Add host name</button>
+          {#if draft.path_hosts?.some((h) => h.behind_https_proxy)}
+            <small class="faint">Behind a proxy: point it at <code>http://127.0.0.1:{draft.http_port}</code>, e.g. <code>tailscale serve --bg {draft.http_port}</code>.</small>
+          {:else if draft.path_hosts?.length}
+            <small class="faint">Without a proxy, Tomahawk serves the name on port {draft.http_port}, and on {draft.https_port} with a certificate from its own authority.</small>
+          {/if}
+        </div>
+      </div>
     </div>
 
     <div class="section-title">PHP</div>
@@ -195,6 +216,13 @@
   .set { display: grid; grid-template-columns: 1fr auto; gap: 24px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line); }
   .set:last-child { border-bottom: none; }
   .set p { margin: 2px 0 0; font-size: 13px; max-width: 560px; }
+  .set.stack { grid-template-columns: 1fr; gap: 12px; }
+  .warnline { color: var(--warn) !important; display: flex; gap: 6px; align-items: flex-start; }
+  .warnline :global(svg) { flex: none; margin-top: 2px; }
+  .hosts { display: grid; gap: 8px; }
+  .hostrow { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: center; }
+  .proxy { gap: 8px; font-size: 13px; color: var(--text-2); white-space: nowrap; }
+  .hosts .add { justify-self: start; }
   .ctl { width: 420px; }
   .ctl.short { width: 220px; }
   .small { font-size: 12.5px; }

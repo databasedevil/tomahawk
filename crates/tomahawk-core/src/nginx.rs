@@ -68,6 +68,18 @@ pub fn main_conf_path(layout: &Layout) -> PathBuf {
     layout.nginx_etc().join("nginx.conf")
 }
 
+/// A site with its own pool (its .htaccess sets PHP options) uses that; others share.
+fn php_upstream_for(input: &NginxInput, site: &Site) -> Option<String> {
+    site.php.as_deref().and_then(|v| {
+        let own = format!("{v}@{}", site.name);
+        if input.php_pools.contains_key(&own) {
+            Some(upstream_name(&own))
+        } else {
+            input.php_pools.contains_key(v).then(|| upstream_name(v))
+        }
+    })
+}
+
 pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
     let mut stats = WriteStats::default();
     let layout = input.layout;
@@ -104,6 +116,13 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
         .iter()
         .map(|s| format!("{}.conf", s.domain))
         .chain(input.tools.iter().map(|t| format!("{}.conf", t.host)))
+        .chain(
+            input
+                .settings
+                .path_hosts
+                .iter()
+                .map(|h| path_host_file(&h.hostname)),
+        )
         .collect();
     for e in std::fs::read_dir(layout.nginx_sites())?.filter_map(Result::ok) {
         let name = e.file_name().to_string_lossy().to_string();
@@ -122,6 +141,69 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
         .default_php
         .filter(|v| input.php_pools.contains_key(*v))
         .map(upstream_name);
+
+    // Path-mode host names: every site again under /<folder>/, from the same site data.
+    for host in &input.settings.path_hosts {
+        let mut blocks = Vec::new();
+        let mut folders = Vec::new();
+        for (site, rules) in input.sites.iter().zip(&rules) {
+            let upstream = php_upstream_for(input, site);
+            let spec = SiteSpec {
+                domain: &site.domain,
+                docroot: &site.docroot,
+                uses_php: site.uses_php,
+                front_controller: site.front_controller,
+                php_upstream: upstream.as_deref(),
+                tls: None,
+                index: "index.php index.html index.htm",
+                rules: rules.clone(),
+                default_deny: true,
+                allow_dirs: site.allow_dirs.clone(),
+                streaming: site.streaming
+                    || (site.uses_php && !site.parked && detect_streaming(&site.docroot)),
+                shared: None,
+                markers: read_markers(
+                    &std::fs::read_to_string(
+                        layout.nginx_sites().join(format!("{}.conf", site.domain)),
+                    )
+                    .unwrap_or_default(),
+                ),
+                logs: Some(layout),
+                share_port: None,
+            };
+            blocks.push(path_site_block(
+                input.settings,
+                &spec,
+                &site.name,
+                site.parked,
+                &host.hostname,
+                host.behind_https_proxy,
+            ));
+            folders.push(site.name.clone());
+        }
+        let tls = if host.behind_https_proxy {
+            None
+        } else {
+            Some(crate::tls::ensure_site_cert(layout, &host.hostname)?)
+        };
+        let conf = path_host_conf(
+            input.settings,
+            host,
+            &blocks,
+            &folders,
+            tls.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
+            shared_dir
+                .as_deref()
+                .map(|d| (d, default_upstream.as_deref())),
+            Some(layout),
+        );
+        let path = layout.nginx_sites().join(path_host_file(&host.hostname));
+        if is_kept(&std::fs::read_to_string(&path).unwrap_or_default()) {
+            stats.kept += 1;
+        } else {
+            std::fs::write(path, conf)?;
+        }
+    }
 
     for (site, rules) in input.sites.iter().zip(rules) {
         let path = layout.nginx_sites().join(format!("{}.conf", site.domain));
@@ -148,15 +230,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
             stats.written += 1;
             continue;
         }
-        // A site with its own pool (its .htaccess sets PHP options) uses that; others share.
-        let upstream = site.php.as_deref().and_then(|v| {
-            let own = format!("{v}@{}", site.name);
-            if input.php_pools.contains_key(&own) {
-                Some(upstream_name(&own))
-            } else {
-                input.php_pools.contains_key(v).then(|| upstream_name(v))
-            }
-        });
+        let upstream = php_upstream_for(input, site);
         let tls = if site.https {
             Some(crate::tls::ensure_site_cert(layout, &site.domain)?)
         } else {
@@ -258,6 +332,9 @@ fn main_conf(input: &NginxInput) -> String {
     let _ = writeln!(c, "    keepalive_timeout 65;");
     let _ = writeln!(c, "    client_max_body_size 256m;");
     let _ = writeln!(c, "    server_names_hash_bucket_size 128;");
+    // Header "setifempty" maps add a variable per header per site (and per path-mode host).
+    let _ = writeln!(c, "    variables_hash_max_size 4096;");
+    let _ = writeln!(c, "    variables_hash_bucket_size 128;");
     let _ = writeln!(c, "    gzip on;");
     for dir in ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"] {
         let _ = writeln!(
@@ -349,20 +426,6 @@ pub fn read_markers(conf_text: &str) -> Vec<String> {
 /// Deny rules (from .htaccess and the defaults) come before the PHP location,
 /// so protected folders' scripts are never run or shown.
 pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
-    let mut allow: Vec<String> = site
-        .allow_dirs
-        .iter()
-        .map(|d| d.trim().trim_matches('/').to_lowercase())
-        .collect();
-    let mut streaming = site.streaming;
-    for m in &site.markers {
-        if let Some(d) = m.strip_prefix(ALLOW_MARKER) {
-            allow.push(d.trim().trim_matches('/').to_lowercase());
-        } else if m == STREAM_MARKER {
-            streaming = true;
-        }
-    }
-
     let mut c = String::new();
     let domain = site.domain;
     let rules = &site.rules;
@@ -381,33 +444,17 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
             line.replace('\n', " ")
         );
     }
-    // "Header setifempty": only add the header when the app didn't send one.
     let var_base = format!(
         "th_{}",
         domain.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
     );
-    let header_lines: Vec<String> = rules
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            if h.if_empty {
-                let var = format!("{var_base}_h{i}");
-                let upstream = format!(
-                    "$upstream_http_{}",
-                    h.name.to_ascii_lowercase().replace('-', "_")
-                );
-                let _ = writeln!(
-                    c,
-                    "map {upstream} ${var} {{ \"\" {}; default \"\"; }}",
-                    nginx_quote(&h.value)
-                );
-                format!("add_header {} ${var} always;", h.name)
-            } else {
-                header_line(h)
-            }
-        })
-        .collect();
+    let Prep {
+        allow,
+        streaming,
+        maps,
+        header_lines,
+    } = site_prep(site, &var_base);
+    c.push_str(&maps);
     let names = format!("{domain} www.{domain} *.{domain}");
 
     if let Some((crt, key)) = site.tls {
@@ -433,264 +480,14 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
     }
     let _ = writeln!(c, "    server_name {names};");
     let _ = writeln!(c, "    root \"{}\";", slash(site.docroot));
-    let index = match &rules.directory_index {
-        Some(files) => files.join(" "),
-        None if site.uses_php && !site.front_controller => {
-            "index.html index.htm index.php".to_string()
-        }
-        None => site.index.to_string(),
-    };
-    let _ = writeln!(c, "    index {index};");
-    let _ = writeln!(c, "    charset utf-8;");
-    let (body_limit, php_timeout) = php_limits(s, rules);
-    let php_log = site.logs.map(|l| slash(&site_log(l, domain, "php")));
-    if let Some(l) = site.logs {
-        let _ = writeln!(
-            c,
-            "    access_log \"{}\";",
-            slash(&site_log(l, domain, "access"))
-        );
-        let _ = writeln!(
-            c,
-            "    error_log \"{}\" warn;",
-            slash(&site_log(l, domain, "error"))
-        );
-    }
-    if let Some(limit) = &body_limit {
-        let _ = writeln!(c, "    client_max_body_size {limit};");
-    }
-    if !header_lines.is_empty() {
-        let _ = writeln!(c, "\n    # Headers from .htaccess");
-        for l in &header_lines {
-            let _ = writeln!(c, "    {l}");
-        }
-    }
-    if !rules.rewrites.is_empty() {
-        let _ = writeln!(c, "\n    # Rewrites from .htaccess");
-        for r in &rules.rewrites {
-            let _ = writeln!(c, "    # {}", r.source);
-            let _ = writeln!(
-                c,
-                "    rewrite {} {} {};",
-                nginx_quote(&r.regex),
-                nginx_quote(&r.replacement),
-                r.flag
-            );
-        }
-    }
-
-    // ---- Deny rules: must come before the PHP regex location.
-    let _ = writeln!(c, "\n    # Hidden files (.env, .git, .htaccess ...)");
-    let _ = writeln!(
-        c,
-        "    location ~ /\\.(?!well-known) {{ deny all; return 404; }}"
-    );
-    if !rules.deny.is_empty() {
-        let _ = writeln!(c, "\n    # Translated from .htaccess");
-        for rule in &rules.deny {
-            let _ = writeln!(c, "    # {}", rule.source().replace('\n', " "));
-            match rule {
-                DenyRule::Prefix { path, .. } => {
-                    let _ = writeln!(
-                        c,
-                        "    location ^~ {} {{ deny all; return 404; }}",
-                        nginx_quote(path)
-                    );
-                }
-                DenyRule::Regex { pattern, .. } => {
-                    let _ = writeln!(
-                        c,
-                        "    location ~* {} {{ deny all; return 404; }}",
-                        nginx_quote(pattern)
-                    );
-                }
-            }
-        }
-    }
-    if site.default_deny {
-        let dirs: Vec<&str> = DEFAULT_DENY_DIRS
-            .iter()
-            .copied()
-            .filter(|d| !allow.iter().any(|a| a == d))
-            .collect();
-        let _ = writeln!(
-            c,
-            "\n    # Default deny list (private data, libraries, credentials)"
-        );
-        if !dirs.is_empty() {
-            let _ = writeln!(
-                c,
-                "    location ~* ^/({})(/|$) {{ deny all; return 404; }}",
-                dirs.join("|")
-            );
-        }
-        let _ = writeln!(c, "    location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
-        if !allow.iter().any(|a| a == "_") {
-            // Underscore scripts (_debug.php, _test.php …) are usually one-off tools.
-            let _ = writeln!(
-                c,
-                "    location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
-            );
-        }
-        let _ = writeln!(c, "    location ~* /(composer\\.(json|lock)|package(-lock)?\\.json)$ {{ deny all; return 404; }}");
-    }
-
-    // ---- Per-file headers (e.g. Cache-Control for the app shell). These are static-file
-    // locations, so a pattern that could match PHP scripts is left out rather than risk
-    // serving source code.
-    for fh in &rules.file_headers {
-        let _ = writeln!(c, "\n    # {}", fh.source);
-        if crate::htaccess::may_match_php(&fh.pattern) {
-            let _ = writeln!(
-                c,
-                "    # (not translated: this pattern could match .php files)"
-            );
-            continue;
-        }
-        let _ = writeln!(c, "    location ~* {} {{", nginx_quote(&fh.pattern));
-        // add_header in a location replaces the server's headers, so repeat them.
-        for l in &header_lines {
-            let _ = writeln!(c, "        {l}");
-        }
-        for h in &fh.headers {
-            let _ = writeln!(c, "        {}", header_line(h));
-        }
-        let _ = writeln!(c, "        try_files $uri =404;");
-        let _ = writeln!(c, "    }}");
-    }
-
-    // ---- Shared folder, served from its own location on every site.
-    if let Some((dir, up)) = site.shared {
-        let _ = writeln!(c, "\n    # Shared folder");
-        let _ = writeln!(
-            c,
-            "    location ^~ /_shared/mirror-data/ {{ deny all; return 404; }}"
-        );
-        let _ = writeln!(c, "    location ^~ /_shared/ {{");
-        let mut alias = slash(dir);
-        if !alias.ends_with('/') {
-            alias.push('/');
-        }
-        let _ = writeln!(c, "        alias \"{alias}\";");
-        let _ = writeln!(c, "        location ~ /\\. {{ deny all; return 404; }}");
-        let _ = writeln!(c, "        location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
-        let _ = writeln!(
-            c,
-            "        location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
-        );
-        match up {
-            Some(up) => {
-                let _ = writeln!(c, "        location ~* \\.php$ {{");
-                let _ = writeln!(
-                    c,
-                    "            if (!-f $request_filename) {{ return 404; }}"
-                );
-                let _ = writeln!(c, "            include fastcgi_params;");
-                let _ = writeln!(
-                    c,
-                    "            fastcgi_param SCRIPT_FILENAME $request_filename;"
-                );
-                if let Some(log) = &php_log {
-                    let _ = writeln!(
-                        c,
-                        "            fastcgi_param PHP_VALUE {};",
-                        nginx_quote(&format!("error_log={log}"))
-                    );
-                }
-                let _ = writeln!(c, "            fastcgi_pass {up};");
-                let _ = writeln!(c, "            fastcgi_read_timeout 300;");
-                let _ = writeln!(c, "        }}");
-            }
-            None => {
-                let _ = writeln!(c, "        location ~* \\.php$ {{ return 503; }}");
-            }
-        }
-        let _ = writeln!(c, "    }}");
-    }
-
-    // ---- Routing and PHP.
-    let _ = writeln!(c);
-    match (site.uses_php, site.php_upstream) {
-        (true, Some(up)) => {
-            let _ = writeln!(c, "    location / {{");
-            if site.front_controller {
-                let _ = writeln!(c, "        try_files $uri $uri/ /index.php?$query_string;");
-            } else {
-                let _ = writeln!(c, "        try_files $uri $uri.html $uri/ =404;");
-            }
-            let _ = writeln!(c, "    }}");
-            let _ = writeln!(c);
-            let _ = writeln!(c, "    location ~* \\.php(/|$) {{");
-            let _ = writeln!(c, "        fastcgi_split_path_info ^(.+?\\.php)(/.*)$;");
-            let _ = writeln!(
-                c,
-                "        if (!-f $realpath_root$fastcgi_script_name) {{ return 404; }}"
-            );
-            let _ = writeln!(c, "        include fastcgi_params;");
-            let _ = writeln!(
-                c,
-                "        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;"
-            );
-            let _ = writeln!(c, "        fastcgi_param DOCUMENT_ROOT $realpath_root;");
-            let _ = writeln!(c, "        fastcgi_param PATH_INFO $fastcgi_path_info;");
-            let _ = writeln!(c, "        fastcgi_param HTTPS $https if_not_empty;");
-            let _ = writeln!(c, "        fastcgi_index index.php;");
-            let _ = writeln!(c, "        fastcgi_pass {up};");
-            let _ = writeln!(c, "        fastcgi_read_timeout {php_timeout};");
-            // .htaccess php_value options are applied by the site's own PHP workers (see
-            // Engine::compute_pool_plan), never through PHP_VALUE, so they can't leak. Only the
-            // per-site error log goes here; every site sets it, so it never carries over.
-            if let Some(log) = &php_log {
-                let _ = writeln!(
-                    c,
-                    "        fastcgi_param PHP_VALUE {};",
-                    nginx_quote(&format!("error_log={log}"))
-                );
-            }
-            // "Header set" replaces what the app sent, as in Apache.
-            for h in rules.headers.iter().filter(|h| h.replace) {
-                let _ = writeln!(c, "        fastcgi_hide_header {};", h.name);
-            }
-            if streaming {
-                let _ = writeln!(
-                    c,
-                    "        # Streaming: send output to the browser as PHP produces it."
-                );
-                let _ = writeln!(c, "        fastcgi_buffering off;");
-                let _ = writeln!(c, "        gzip off;");
-            } else {
-                let _ = writeln!(c, "        fastcgi_buffers 16 16k;");
-                let _ = writeln!(c, "        fastcgi_buffer_size 32k;");
-            }
-            let _ = writeln!(c, "    }}");
-        }
-        (true, None) => {
-            let _ = writeln!(
-                c,
-                "    # No PHP version is installed or running for this site yet."
-            );
-            let _ = writeln!(c, "    location ~* \\.php(/|$) {{ return 503; }}");
-            let _ = writeln!(
-                c,
-                "    location / {{ try_files $uri $uri.html $uri/ =404; }}"
-            );
-        }
-        (false, _) => {
-            let _ = writeln!(c, "    location / {{");
-            let _ = writeln!(c, "        try_files $uri $uri.html $uri/ =404;");
-            let _ = writeln!(c, "    }}");
-            // Never hand out source code, even if a .php file appears later.
-            let _ = writeln!(c, "    location ~* \\.php(/|$) {{ return 404; }}");
-        }
-    }
-    let _ = writeln!(c);
-    let _ = writeln!(
-        c,
-        "    location = /favicon.ico {{ access_log off; log_not_found off; }}"
-    );
-    let _ = writeln!(
-        c,
-        "    location = /robots.txt  {{ access_log off; log_not_found off; }}"
+    site_inner(
+        s,
+        site,
+        &allow,
+        streaming,
+        &header_lines,
+        &Mount::ROOT,
+        &mut c,
     );
     let _ = writeln!(c, "}}");
     if let Some(lp) = site.share_port {
@@ -714,6 +511,652 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
         c.push_str(&body);
     }
     c
+}
+
+/// What a site's generated config needs before its locations: folders allowed past the
+/// deny list, streaming, and the .htaccess headers (with the `map`s "setifempty" uses).
+struct Prep {
+    allow: Vec<String>,
+    streaming: bool,
+    maps: String,
+    header_lines: Vec<String>,
+}
+
+fn site_prep(site: &SiteSpec, var_base: &str) -> Prep {
+    let mut allow: Vec<String> = site
+        .allow_dirs
+        .iter()
+        .map(|d| d.trim().trim_matches('/').to_lowercase())
+        .collect();
+    let mut streaming = site.streaming;
+    for m in &site.markers {
+        if let Some(d) = m.strip_prefix(ALLOW_MARKER) {
+            allow.push(d.trim().trim_matches('/').to_lowercase());
+        } else if m == STREAM_MARKER {
+            streaming = true;
+        }
+    }
+    // "Header setifempty": only add the header when the app didn't send one.
+    let mut maps = String::new();
+    let header_lines: Vec<String> = site
+        .rules
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            if h.if_empty {
+                let var = format!("{var_base}_h{i}");
+                let upstream = format!(
+                    "$upstream_http_{}",
+                    h.name.to_ascii_lowercase().replace('-', "_")
+                );
+                let _ = writeln!(
+                    maps,
+                    "map {upstream} ${var} {{ \"\" {}; default \"\"; }}",
+                    nginx_quote(&h.value)
+                );
+                format!("add_header {} ${var} always;", h.name)
+            } else {
+                header_line(h)
+            }
+        })
+        .collect();
+    Prep {
+        allow,
+        streaming,
+        maps,
+        header_lines,
+    }
+}
+
+/// Where a site's locations go: the root of its own server (`<name>.test`), or under
+/// `/<folder>/` on a path-mode host name.
+pub struct Mount<'a> {
+    /// "" for a site's own server; "/shop" in path mode.
+    pub prefix: &'a str,
+    /// Indentation of lines at this level.
+    pub ind: &'a str,
+    /// Requests arrive through a proxy that terminated HTTPS.
+    pub https_on: bool,
+}
+
+impl Mount<'_> {
+    pub const ROOT: Mount<'static> = Mount {
+        prefix: "",
+        ind: "    ",
+        https_on: false,
+    };
+
+    fn path_mode(&self) -> bool {
+        !self.prefix.is_empty()
+    }
+
+    /// A URI regex anchored at the site root (`^/…`, optionally after `(?i)`) moved under the prefix.
+    /// Unanchored patterns stay as they are: they're inside the site's own location anyway.
+    pub fn re(&self, pat: &str) -> String {
+        if !self.path_mode() {
+            return pat.to_string();
+        }
+        let (flags, rest) = match pat.strip_prefix("(?i)") {
+            Some(r) => ("(?i)", r),
+            None => ("", pat),
+        };
+        match rest.strip_prefix("^/") {
+            Some(r) => format!("{flags}^{}/{r}", regex_escape(self.prefix)),
+            None => pat.to_string(),
+        }
+    }
+
+    /// A path under the site root (`/lib/`) moved under the prefix.
+    pub fn uri(&self, path: &str) -> String {
+        if self.path_mode() && path.starts_with('/') {
+            format!("{}{path}", self.prefix)
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// A rewrite target: local paths move under the prefix, full URLs don't.
+    fn target(&self, t: &str) -> String {
+        if t.contains("://") {
+            t.to_string()
+        } else {
+            self.uri(t)
+        }
+    }
+}
+
+pub fn regex_escape(s: &str) -> String {
+    let mut o = String::new();
+    for ch in s.chars() {
+        if "\\.+*?()|[]{}^$#&-~ ".contains(ch) {
+            o.push('\\');
+        }
+        o.push(ch);
+    }
+    o
+}
+
+/// Everything inside a site's server block (or its path-mode location): index, logs,
+/// limits, headers, rewrites, deny rules, per-file headers, the shared folder and routing.
+fn site_inner(
+    s: &Settings,
+    site: &SiteSpec,
+    allow: &[String],
+    streaming: bool,
+    header_lines: &[String],
+    m: &Mount,
+    c: &mut String,
+) {
+    let i = m.ind;
+    let domain = site.domain;
+    let rules = &site.rules;
+    let index = match &rules.directory_index {
+        Some(files) => files.join(" "),
+        None if site.uses_php && !site.front_controller => {
+            "index.html index.htm index.php".to_string()
+        }
+        None => site.index.to_string(),
+    };
+    let _ = writeln!(c, "{i}index {index};");
+    let _ = writeln!(c, "{i}charset utf-8;");
+    let (body_limit, php_timeout) = php_limits(s, rules);
+    let php_log = site.logs.map(|l| slash(&site_log(l, domain, "php")));
+    if let Some(l) = site.logs {
+        let _ = writeln!(
+            c,
+            "{i}access_log \"{}\";",
+            slash(&site_log(l, domain, "access"))
+        );
+        let _ = writeln!(
+            c,
+            "{i}error_log \"{}\" warn;",
+            slash(&site_log(l, domain, "error"))
+        );
+    }
+    if let Some(limit) = &body_limit {
+        let _ = writeln!(c, "{i}client_max_body_size {limit};");
+    }
+    if !header_lines.is_empty() {
+        let _ = writeln!(c, "\n{i}# Headers from .htaccess");
+        for l in header_lines {
+            let _ = writeln!(c, "{i}{l}");
+        }
+    }
+    if !rules.rewrites.is_empty() {
+        let _ = writeln!(c, "\n{i}# Rewrites from .htaccess");
+        for r in &rules.rewrites {
+            let _ = writeln!(c, "{i}# {}", r.source);
+            let _ = writeln!(
+                c,
+                "{i}rewrite {} {} {};",
+                nginx_quote(&m.re(&r.regex)),
+                nginx_quote(&m.target(&r.replacement)),
+                r.flag
+            );
+        }
+    }
+
+    // ---- Deny rules: must come before the PHP regex location.
+    let _ = writeln!(c, "\n{i}# Hidden files (.env, .git, .htaccess ...)");
+    let _ = writeln!(
+        c,
+        "{i}location ~ /\\.(?!well-known) {{ deny all; return 404; }}"
+    );
+    if !rules.deny.is_empty() {
+        let _ = writeln!(c, "\n{i}# Translated from .htaccess");
+        for rule in &rules.deny {
+            let _ = writeln!(c, "{i}# {}", rule.source().replace('\n', " "));
+            match rule {
+                DenyRule::Prefix { path, .. } => {
+                    let _ = writeln!(
+                        c,
+                        "{i}location ^~ {} {{ deny all; return 404; }}",
+                        nginx_quote(&m.uri(path))
+                    );
+                }
+                DenyRule::Regex { pattern, .. } => {
+                    let _ = writeln!(
+                        c,
+                        "{i}location ~* {} {{ deny all; return 404; }}",
+                        nginx_quote(&m.re(pattern))
+                    );
+                }
+            }
+        }
+    }
+    if site.default_deny {
+        let dirs: Vec<&str> = DEFAULT_DENY_DIRS
+            .iter()
+            .copied()
+            .filter(|d| !allow.iter().any(|a| a == d))
+            .collect();
+        let _ = writeln!(
+            c,
+            "\n{i}# Default deny list (private data, libraries, credentials)"
+        );
+        if !dirs.is_empty() {
+            let _ = writeln!(c, "{i}location ~* {} {{ deny all; return 404; }}", {
+                let re = m.re(&format!("^/({})(/|$)", dirs.join("|")));
+                if m.path_mode() {
+                    nginx_quote(&re)
+                } else {
+                    re
+                }
+            });
+        }
+        let _ = writeln!(c, "{i}location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
+        if !allow.iter().any(|a| a == "_") {
+            // Underscore scripts (_debug.php, _test.php …) are usually one-off tools.
+            let _ = writeln!(
+                c,
+                "{i}location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
+            );
+        }
+        let _ = writeln!(c, "{i}location ~* /(composer\\.(json|lock)|package(-lock)?\\.json)$ {{ deny all; return 404; }}");
+    }
+
+    // ---- Per-file headers (e.g. Cache-Control for the app shell). These are static-file
+    // locations, so a pattern that could match PHP scripts is left out rather than risk
+    // serving source code.
+    for fh in &rules.file_headers {
+        let _ = writeln!(c, "\n{i}# {}", fh.source);
+        if crate::htaccess::may_match_php(&fh.pattern) {
+            let _ = writeln!(
+                c,
+                "{i}# (not translated: this pattern could match .php files)"
+            );
+            continue;
+        }
+        let _ = writeln!(c, "{i}location ~* {} {{", nginx_quote(&m.re(&fh.pattern)));
+        // add_header in a location replaces the server's headers, so repeat them.
+        for l in header_lines {
+            let _ = writeln!(c, "{i}    {l}");
+        }
+        for h in &fh.headers {
+            let _ = writeln!(c, "{i}    {}", header_line(h));
+        }
+        let _ = writeln!(c, "{i}    try_files $uri =404;");
+        let _ = writeln!(c, "{i}}}");
+    }
+
+    // ---- Shared folder, served from its own location on every site.
+    if let Some((dir, up)) = site.shared.filter(|_| !m.path_mode()) {
+        shared_location(c, i, dir, up, php_log.as_deref());
+    }
+
+    // ---- Routing and PHP.
+    let _ = writeln!(c);
+    if m.path_mode() {
+        path_routing(site, m, &php_log, &php_timeout, streaming, c);
+        return;
+    }
+    match (site.uses_php, site.php_upstream) {
+        (true, Some(up)) => {
+            let _ = writeln!(c, "{i}location / {{");
+            if site.front_controller {
+                let _ = writeln!(c, "{i}    try_files $uri $uri/ /index.php?$query_string;");
+            } else {
+                let _ = writeln!(c, "{i}    try_files $uri $uri.html $uri/ =404;");
+            }
+            let _ = writeln!(c, "{i}}}");
+            let _ = writeln!(c);
+            let _ = writeln!(c, "{i}location ~* \\.php(/|$) {{");
+            let _ = writeln!(c, "{i}    fastcgi_split_path_info ^(.+?\\.php)(/.*)$;");
+            let _ = writeln!(
+                c,
+                "{i}    if (!-f $realpath_root$fastcgi_script_name) {{ return 404; }}"
+            );
+            let _ = writeln!(c, "{i}    include fastcgi_params;");
+            let _ = writeln!(
+                c,
+                "{i}    fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;"
+            );
+            let _ = writeln!(c, "{i}    fastcgi_param DOCUMENT_ROOT $realpath_root;");
+            let _ = writeln!(c, "{i}    fastcgi_param PATH_INFO $fastcgi_path_info;");
+            let _ = writeln!(c, "{i}    fastcgi_param HTTPS $https if_not_empty;");
+            let _ = writeln!(c, "{i}    fastcgi_index index.php;");
+            let _ = writeln!(c, "{i}    fastcgi_pass {up};");
+            let _ = writeln!(c, "{i}    fastcgi_read_timeout {php_timeout};");
+            // .htaccess php_value options are applied by the site's own PHP workers (see
+            // Engine::compute_pool_plan), never through PHP_VALUE, so they can't leak. Only the
+            // per-site error log goes here; every site sets it, so it never carries over.
+            if let Some(log) = &php_log {
+                let _ = writeln!(
+                    c,
+                    "{i}    fastcgi_param PHP_VALUE {};",
+                    nginx_quote(&format!("error_log={log}"))
+                );
+            }
+            // "Header set" replaces what the app sent, as in Apache.
+            for h in rules.headers.iter().filter(|h| h.replace) {
+                let _ = writeln!(c, "{i}    fastcgi_hide_header {};", h.name);
+            }
+            if streaming {
+                let _ = writeln!(
+                    c,
+                    "{i}    # Streaming: send output to the browser as PHP produces it."
+                );
+                let _ = writeln!(c, "{i}    fastcgi_buffering off;");
+                let _ = writeln!(c, "{i}    gzip off;");
+            } else {
+                let _ = writeln!(c, "{i}    fastcgi_buffers 16 16k;");
+                let _ = writeln!(c, "{i}    fastcgi_buffer_size 32k;");
+            }
+            let _ = writeln!(c, "{i}}}");
+        }
+        (true, None) => {
+            let _ = writeln!(
+                c,
+                "{i}# No PHP version is installed or running for this site yet."
+            );
+            let _ = writeln!(c, "{i}location ~* \\.php(/|$) {{ return 503; }}");
+            let _ = writeln!(
+                c,
+                "{i}location / {{ try_files $uri $uri.html $uri/ =404; }}"
+            );
+        }
+        (false, _) => {
+            let _ = writeln!(c, "{i}location / {{");
+            let _ = writeln!(c, "{i}    try_files $uri $uri.html $uri/ =404;");
+            let _ = writeln!(c, "{i}}}");
+            // Never hand out source code, even if a .php file appears later.
+            let _ = writeln!(c, "{i}location ~* \\.php(/|$) {{ return 404; }}");
+        }
+    }
+    let _ = writeln!(c);
+    let _ = writeln!(
+        c,
+        "{i}location = /favicon.ico {{ access_log off; log_not_found off; }}"
+    );
+    let _ = writeln!(
+        c,
+        "{i}location = /robots.txt  {{ access_log off; log_not_found off; }}"
+    );
+}
+
+/// The shared folder (`/_shared/`), with its own deny rules and PHP.
+fn shared_location(c: &mut String, i: &str, dir: &Path, up: Option<&str>, php_log: Option<&str>) {
+    let _ = writeln!(c, "\n{i}# Shared folder");
+    let _ = writeln!(
+        c,
+        "{i}location ^~ /_shared/mirror-data/ {{ deny all; return 404; }}"
+    );
+    let _ = writeln!(c, "{i}location ^~ /_shared/ {{");
+    let mut alias = slash(dir);
+    if !alias.ends_with('/') {
+        alias.push('/');
+    }
+    let _ = writeln!(c, "{i}    alias \"{alias}\";");
+    let _ = writeln!(c, "{i}    location ~ /\\. {{ deny all; return 404; }}");
+    let _ = writeln!(c, "{i}    location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ {{ deny all; return 404; }}");
+    let _ = writeln!(
+        c,
+        "{i}    location ~* /_[^/]*\\.php$ {{ deny all; return 404; }}"
+    );
+    match up {
+        Some(up) => {
+            let _ = writeln!(c, "{i}    location ~* \\.php$ {{");
+            let _ = writeln!(c, "{i}        if (!-f $request_filename) {{ return 404; }}");
+            let _ = writeln!(c, "{i}        include fastcgi_params;");
+            let _ = writeln!(
+                c,
+                "{i}        fastcgi_param SCRIPT_FILENAME $request_filename;"
+            );
+            if let Some(log) = php_log {
+                let _ = writeln!(
+                    c,
+                    "{i}        fastcgi_param PHP_VALUE {};",
+                    nginx_quote(&format!("error_log={log}"))
+                );
+            }
+            let _ = writeln!(c, "{i}        fastcgi_pass {up};");
+            let _ = writeln!(c, "{i}        fastcgi_read_timeout 300;");
+            let _ = writeln!(c, "{i}    }}");
+        }
+        None => {
+            let _ = writeln!(c, "{i}    location ~* \\.php$ {{ return 503; }}");
+        }
+    }
+    let _ = writeln!(c, "{i}}}");
+}
+
+/// Path mode: routing and PHP for a site inside `location /<folder>/ { alias <web root>/; }`.
+/// PHP scripts are found from the URI (`/<folder>/<script>.php`), so SCRIPT_NAME keeps the
+/// prefix and frameworks work out their base path from it.
+fn path_routing(
+    site: &SiteSpec,
+    m: &Mount,
+    php_log: &Option<String>,
+    php_timeout: &u64,
+    streaming: bool,
+    c: &mut String,
+) {
+    let i = m.ind;
+    let pre = m.prefix;
+    let root = slash(site.docroot).trim_end_matches('/').to_string();
+    let php_re = nginx_quote(&format!("^{}/(.+?\\.php)(/.*)?$", regex_escape(pre)));
+    match (site.uses_php, site.php_upstream) {
+        (true, Some(up)) => {
+            if site.front_controller {
+                let _ = writeln!(
+                    c,
+                    "{i}try_files $uri $uri/ {};",
+                    nginx_quote(&format!("{pre}/index.php?$query_string"))
+                );
+            } else {
+                let _ = writeln!(c, "{i}try_files $uri $uri.html $uri/ =404;");
+            }
+            let _ = writeln!(c);
+            let _ = writeln!(c, "{i}location ~* {php_re} {{");
+            let _ = writeln!(c, "{i}    set $th_script $1;");
+            let _ = writeln!(c, "{i}    set $th_info $2;");
+            let _ = writeln!(c, "{i}    if (!-f \"{root}/$th_script\") {{ return 404; }}");
+            let _ = writeln!(c, "{i}    include fastcgi_params;");
+            let _ = writeln!(
+                c,
+                "{i}    fastcgi_param SCRIPT_FILENAME \"{root}/$th_script\";"
+            );
+            let _ = writeln!(
+                c,
+                "{i}    fastcgi_param SCRIPT_NAME {};",
+                nginx_quote(&format!("{pre}/$th_script"))
+            );
+            let _ = writeln!(c, "{i}    fastcgi_param DOCUMENT_ROOT \"{root}\";");
+            let _ = writeln!(c, "{i}    fastcgi_param PATH_INFO $th_info;");
+            if m.https_on {
+                // HTTPS was terminated by the proxy in front of this host name.
+                let _ = writeln!(c, "{i}    fastcgi_param HTTPS on;");
+                let _ = writeln!(c, "{i}    fastcgi_param HTTP_X_FORWARDED_PROTO https;");
+            } else {
+                let _ = writeln!(c, "{i}    fastcgi_param HTTPS $https if_not_empty;");
+            }
+            let _ = writeln!(c, "{i}    fastcgi_pass {up};");
+            let _ = writeln!(c, "{i}    fastcgi_read_timeout {php_timeout};");
+            if let Some(log) = php_log {
+                let _ = writeln!(
+                    c,
+                    "{i}    fastcgi_param PHP_VALUE {};",
+                    nginx_quote(&format!("error_log={log}"))
+                );
+            }
+            for h in site.rules.headers.iter().filter(|h| h.replace) {
+                let _ = writeln!(c, "{i}    fastcgi_hide_header {};", h.name);
+            }
+            if streaming {
+                let _ = writeln!(c, "{i}    fastcgi_buffering off;");
+                let _ = writeln!(c, "{i}    gzip off;");
+            } else {
+                let _ = writeln!(c, "{i}    fastcgi_buffers 16 16k;");
+                let _ = writeln!(c, "{i}    fastcgi_buffer_size 32k;");
+            }
+            let _ = writeln!(c, "{i}}}");
+        }
+        (true, None) => {
+            let _ = writeln!(
+                c,
+                "{i}# No PHP version is installed or running for this site yet."
+            );
+            let _ = writeln!(c, "{i}try_files $uri $uri.html $uri/ =404;");
+            let _ = writeln!(c, "{i}location ~* \\.php(/|$) {{ return 503; }}");
+        }
+        (false, _) => {
+            let _ = writeln!(c, "{i}try_files $uri $uri.html $uri/ =404;");
+            let _ = writeln!(c, "{i}location ~* \\.php(/|$) {{ return 404; }}");
+        }
+    }
+}
+
+/// Deny rules for everything under a path-mode host name, whatever each site allows.
+pub const SAFETY_NET: &[&str] = &[
+    "location ~ /\\.(?!well-known) { deny all; return 404; }",
+    "location ~* \\.(sqlite|sqlite3|db|sql|bak|log|ini|lock|env)$ { deny all; return 404; }",
+    "location ~* /(composer\\.(json|lock)|package(-lock)?\\.json)$ { deny all; return 404; }",
+];
+
+/// A site's block on a path-mode host: `/<folder>/` serves it with the same rules as its own
+/// `<name>.test` server. Returns (maps, locations).
+pub fn path_site_block(
+    s: &Settings,
+    site: &SiteSpec,
+    folder: &str,
+    parked: bool,
+    host_key: &str,
+    https_on: bool,
+) -> (String, String) {
+    let mut c = String::new();
+    let prefix = format!("/{folder}");
+    let quoted = nginx_quote(&format!("{prefix}/"));
+    let _ = writeln!(c, "\n    # {folder}");
+    let _ = writeln!(
+        c,
+        "    location = {} {{ return 301 {}; }}",
+        nginx_quote(&prefix),
+        quoted
+    );
+    if parked {
+        let _ = writeln!(c, "    location {quoted} {{");
+        let _ = writeln!(c, "        default_type text/html;");
+        let _ = writeln!(c, "        add_header Cache-Control \"no-store\" always;");
+        let _ = writeln!(
+            c,
+            "        return 503 \"<!doctype html><meta charset=utf-8><title>Parked</title><p>{} is parked in Tomahawk.</p>\";",
+            html(folder).replace('"', "&quot;")
+        );
+        let _ = writeln!(c, "    }}");
+        return (String::new(), c);
+    }
+    let var_base = format!(
+        "thp_{}_{}",
+        host_key.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+        site.domain
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    );
+    let Prep {
+        allow,
+        streaming,
+        maps,
+        header_lines,
+    } = site_prep(site, &var_base);
+    let mut alias = slash(site.docroot);
+    if !alias.ends_with('/') {
+        alias.push('/');
+    }
+    let _ = writeln!(c, "    location {quoted} {{");
+    let _ = writeln!(c, "        alias \"{alias}\";");
+    let m = Mount {
+        prefix: &prefix,
+        ind: "        ",
+        https_on,
+    };
+    site_inner(s, site, &allow, streaming, &header_lines, &m, &mut c);
+    let _ = writeln!(c, "    }}");
+    (maps, c)
+}
+
+/// The server for one path-mode host name: every site at `/<folder>/`.
+pub fn path_host_conf(
+    s: &Settings,
+    host: &crate::settings::PathHost,
+    blocks: &[(String, String)],
+    folders: &[String],
+    tls: Option<(&Path, &Path)>,
+    shared: Option<(&Path, Option<&str>)>,
+    logs: Option<&Layout>,
+) -> String {
+    let h = &host.hostname;
+    let mut c = String::new();
+    let _ = writeln!(c, "{HEADER} for path-mode host {h}: every site at /<folder>/. Change it in Tomahawk's Settings.");
+    let _ = writeln!(c, "# Every site under one name: only expose this to networks you trust (your LAN or tailnet).");
+    for (maps, _) in blocks {
+        c.push_str(maps);
+    }
+    let _ = writeln!(c, "\nserver {{");
+    let _ = writeln!(c, "    listen {};", s.http_port);
+    if let Some((crt, key)) = tls {
+        let _ = writeln!(c, "    listen {} ssl;", s.https_port);
+        let _ = writeln!(c, "    http2 on;");
+        let _ = writeln!(c, "    ssl_certificate \"{}\";", slash(crt));
+        let _ = writeln!(c, "    ssl_certificate_key \"{}\";", slash(key));
+        let _ = writeln!(c, "    ssl_protocols TLSv1.2 TLSv1.3;");
+    }
+    let _ = writeln!(c, "    server_name {h};");
+    let _ = writeln!(c, "    root \"{}\";", slash(&s.www_dir));
+    let _ = writeln!(c, "    charset utf-8;");
+    let _ = writeln!(
+        c,
+        "    # Relative redirects, so a proxy's scheme and port are kept."
+    );
+    let _ = writeln!(c, "    absolute_redirect off;");
+    if let Some(l) = logs {
+        let key = format!("_path-{h}");
+        let _ = writeln!(
+            c,
+            "    access_log \"{}\";",
+            slash(&site_log(l, &key, "access"))
+        );
+        let _ = writeln!(
+            c,
+            "    error_log \"{}\" warn;",
+            slash(&site_log(l, &key, "error"))
+        );
+    }
+    let _ = writeln!(c, "\n    # Safety net for every site under this name.");
+    for rule in SAFETY_NET {
+        let _ = writeln!(c, "    {rule}");
+    }
+    if let Some((dir, up)) = shared {
+        let _ = writeln!(c, "\n    # Shared folder");
+        shared_location(&mut c, "    ", dir, up, None);
+    }
+    let mut list = String::new();
+    for f in folders {
+        let _ = write!(
+            list,
+            "<li><a href='/{0}/'>{0}</a>",
+            html(f).replace('"', "&quot;")
+        );
+    }
+    let _ = writeln!(c, "\n    location = / {{");
+    let _ = writeln!(c, "        default_type text/html;");
+    let _ = writeln!(
+        c,
+        "        return 200 \"<!doctype html><meta charset=utf-8><title>{}</title><body style='font:15px system-ui;margin:2rem'><h1 style='font-size:1.3rem'>Sites on {}</h1><ul>{list}</ul>\";",
+        html(h),
+        html(h)
+    );
+    let _ = writeln!(c, "    }}");
+    let _ = writeln!(c, "    location / {{ return 404; }}");
+    for (_, block) in blocks {
+        c.push_str(block);
+    }
+    let _ = writeln!(c, "}}");
+    c
+}
+
+/// File name of a path-mode host's config.
+pub fn path_host_file(hostname: &str) -> String {
+    format!("_path-{hostname}.conf")
 }
 
 fn header_line(h: &Header) -> String {
@@ -999,10 +1442,10 @@ mod tests {
     fn shared_folder_block() {
         let s = Settings::defaults_for(Path::new("/t"));
         let mut sp = spec("a.test", Path::new("/w/a"));
-        sp.shared = Some((Path::new("D:/xampp/htdocs/_shared"), Some("php_8_6_0")));
+        sp.shared = Some((Path::new("C:/web/_shared"), Some("php_8_6_0")));
         let c = site_conf(&s, &sp);
         assert!(c.contains("location ^~ /_shared/mirror-data/ { deny all; return 404; }"));
-        assert!(c.contains("alias \"D:/xampp/htdocs/_shared/\";"));
+        assert!(c.contains("alias \"C:/web/_shared/\";"));
         assert!(c.contains("fastcgi_param SCRIPT_FILENAME $request_filename;"));
     }
 
@@ -1118,5 +1561,94 @@ mod tests {
         assert!(c.contains("return 301 https://$host$request_uri;"));
         assert!(c.contains("listen 443 ssl;"));
         assert!(c.contains("try_files $uri $uri.html $uri/ =404;"));
+    }
+
+    #[test]
+    fn mount_moves_anchored_patterns_under_the_prefix() {
+        let m = Mount {
+            prefix: "/My.Site",
+            ind: "        ",
+            https_on: true,
+        };
+        assert_eq!(m.re("^/(?:backups/)"), "^/My\\.Site/(?:backups/)");
+        assert_eq!(m.re("(?i)^/app/x$"), "(?i)^/My\\.Site/app/x$");
+        assert_eq!(m.re("(?:\\.(sqlite|json)$)"), "(?:\\.(sqlite|json)$)");
+        assert_eq!(m.uri("/lib/private/"), "/My.Site/lib/private/");
+        assert_eq!(m.target("/index.php?x=1"), "/My.Site/index.php?x=1");
+        assert_eq!(m.target("https://example.com/"), "https://example.com/");
+        assert_eq!(Mount::ROOT.re("^/a"), "^/a");
+    }
+
+    #[test]
+    fn path_mode_block_uses_the_sites_own_rules() {
+        let s = Settings::defaults_for(Path::new("/t"));
+        let root = Path::new("/www/shop/public");
+        let mut sp = spec("shop.test", root);
+        sp.rules.deny.push(DenyRule::Prefix {
+            path: "/lib/private/".into(),
+            source: "x".into(),
+        });
+        sp.rules.deny.push(DenyRule::Regex {
+            pattern: "^/(?:backups/)".into(),
+            source: "y".into(),
+        });
+        sp.rules.rewrites.push(crate::htaccess::Rewrite {
+            regex: "^/(?:old)$".into(),
+            replacement: "/new.php?".into(),
+            flag: "last",
+            source: "z".into(),
+        });
+        let (_, b) = path_site_block(&s, &sp, "shop", false, "pc.ts.net", true);
+        assert!(b.contains("location = \"/shop\" { return 301 \"/shop/\"; }"));
+        assert!(b.contains("location \"/shop/\" {"));
+        assert!(b.contains("alias \"/www/shop/public/\";"));
+        assert!(b.contains("location ^~ \"/shop/lib/private/\" { deny all; return 404; }"));
+        assert!(b.contains("location ~* \"^/shop/(?:backups/)\" { deny all; return 404; }"));
+        assert!(b.contains("rewrite \"^/shop/(?:old)$\" \"/shop/new.php?\" last;"));
+        assert!(b.contains("\"^/shop/(data|lib|"));
+        assert!(b.contains("location ~ /\\.(?!well-known) { deny all; return 404; }"));
+        assert!(b.contains("try_files $uri $uri/ \"/shop/index.php?$query_string\";"));
+        assert!(b.contains("fastcgi_param SCRIPT_FILENAME \"/www/shop/public/$th_script\";"));
+        assert!(b.contains("fastcgi_param SCRIPT_NAME \"/shop/$th_script\";"));
+        assert!(b.contains("fastcgi_param HTTPS on;"));
+        assert!(b.contains("fastcgi_param HTTP_X_FORWARDED_PROTO https;"));
+        assert!(
+            !b.contains("location / {"),
+            "no root location inside a prefix"
+        );
+        assert!(
+            !b.contains("/_shared/"),
+            "the shared folder is served once per host"
+        );
+        // Deny rules come before the PHP location.
+        assert!(b.find("deny all").unwrap() < b.find("fastcgi_pass").unwrap());
+
+        let (_, direct) = path_site_block(&s, &sp, "shop", false, "pc.lan", false);
+        assert!(direct.contains("fastcgi_param HTTPS $https if_not_empty;"));
+        assert!(!direct.contains("X_FORWARDED_PROTO"));
+
+        let (_, parked) = path_site_block(&s, &sp, "shop", true, "pc.ts.net", true);
+        assert!(parked.contains("return 503") && !parked.contains("fastcgi"));
+
+        let host = crate::settings::PathHost {
+            hostname: "pc.ts.net".into(),
+            behind_https_proxy: true,
+        };
+        let conf = path_host_conf(
+            &s,
+            &host,
+            &[(String::new(), b)],
+            &["shop".into()],
+            None,
+            None,
+            None,
+        );
+        assert!(conf.contains("server_name pc.ts.net;"));
+        assert!(conf.contains("absolute_redirect off;"));
+        assert!(conf.contains("location / { return 404; }"));
+        for rule in SAFETY_NET {
+            assert!(conf.contains(rule));
+        }
+        assert!(!conf.contains("ssl_certificate"));
     }
 }

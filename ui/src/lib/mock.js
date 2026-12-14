@@ -31,6 +31,7 @@ const state = {
     auto_update: true,
     dns_server: true,
     tomacraft: true,
+    path_hosts: [],
     sites: { legacy: { php: "8.2.29", https: null, docroot: null }, docs: { parked: true } },
   },
   bots: [

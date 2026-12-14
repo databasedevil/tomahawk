@@ -68,6 +68,17 @@ pub struct SiteOverride {
     pub share: Option<crate::tailscale::Share>,
 }
 
+/// A host name that serves every site under one name, at `https://<hostname>/<folder>/`
+/// (like XAMPP's `localhost/<folder>`), e.g. this PC's Tailscale name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PathHost {
+    pub hostname: String,
+    /// Requests come through a proxy that terminated HTTPS (Tailscale Serve, a load balancer):
+    /// PHP is told the request is HTTPS (HTTPS=on, X-Forwarded-Proto: https).
+    pub behind_https_proxy: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -118,6 +129,9 @@ pub struct Settings {
 
     /// TomaCraft (Minecraft servers) is turned on: its screen shows in the sidebar.
     pub tomacraft: bool,
+
+    /// Path-mode host names: each serves every site at `/<folder>/` (off when empty).
+    pub path_hosts: Vec<PathHost>,
 
     /// Folder served at /_shared/ on every site (None = `<www>\\_shared` if it exists).
     pub shared_dir: Option<PathBuf>,
@@ -186,6 +200,7 @@ impl Settings {
             sites: BTreeMap::new(),
             bots: BTreeMap::new(),
             tomacraft: false,
+            path_hosts: vec![],
             shared_dir: None,
             settings_version: SETTINGS_VERSION,
         }

@@ -234,6 +234,7 @@ impl Engine {
         }
         let old = self.settings();
         let mut new = new;
+        new.path_hosts = clean_path_hosts(&new.path_hosts, &new.tld)?;
         // These change only through their own actions (each needs an admin or Windows prompt).
         new.dns_server = old.dns_server;
         new.ca_trusted = old.ca_trusted;
@@ -2373,6 +2374,42 @@ impl Drop for Engine {
             }
         }
     }
+}
+
+/// Check and tidy path-mode host names (lowercase, no duplicates).
+fn clean_path_hosts(
+    hosts: &[crate::settings::PathHost],
+    tld: &str,
+) -> Result<Vec<crate::settings::PathHost>> {
+    let mut out: Vec<crate::settings::PathHost> = Vec::new();
+    for h in hosts {
+        let name = h.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let ok = name.len() <= 253
+            && name.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if !ok {
+            bail!("“{}” isn't a valid host name", h.hostname.trim());
+        }
+        if name == "localhost" || name.ends_with(&format!(".{tld}")) {
+            bail!("{name} is already used by Tomahawk; pick another name for path mode");
+        }
+        if out.iter().any(|o| o.hostname == name) {
+            continue;
+        }
+        out.push(crate::settings::PathHost {
+            hostname: name,
+            behind_https_proxy: h.behind_https_proxy,
+        });
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ TomaCraft

@@ -110,6 +110,31 @@ request is HTTPS. Only the ports Tomahawk uses are changed; your other Serve set
 when the web server starts and listed under **Settings → Tailscale**. Apps that store their own address
 (WordPress's site URL, Laravel's `APP_URL`) may redirect visitors back to the `.test` name.
 
+## Path-mode host names
+
+Off by default. In **Settings → Sites → Path-mode host names** you can add host names (for example this PC's
+Tailscale name, or a name on your LAN). Each one serves **every site** at `http(s)://<name>/<folder>/`, the way
+XAMPP serves `localhost/<folder>`, from your configured web root.
+
+- Each site's block is generated from the same data as its `<folder>.test` config, moved under `/<folder>/`:
+  web root, `.htaccess` rewrites, headers and deny rules, the default deny list, per-file cache headers, PHP version
+  and workers, upload/time limits and streaming. A parked site answers 503. `/` lists the sites; anything outside
+  a site folder is 404.
+- A safety net applies to everything under the name, whatever a site allows: hidden files (`.git`, `.env`…),
+  database/dump/backup/log files, and `composer.json` / `package.json`.
+- **Behind HTTPS proxy**: turn this on when something else terminates HTTPS and forwards plain HTTP to Tomahawk
+  (e.g. `tailscale serve --bg 80`). PHP is then told the request is HTTPS (`HTTPS=on`,
+  `X-Forwarded-Proto: https`). Without it, the name is also served over HTTPS with a certificate from Tomahawk's
+  local certificate authority.
+- Redirects are relative, so the proxy's scheme and port are kept. Apps that build absolute links from `/`
+  (rather than their own folder) need their base path set to `/<folder>/`.
+
+> **Only use path mode on networks you trust (your LAN or tailnet).** It exposes every site in the web root under
+> one name, to anyone who can reach this PC on it. The same deny rules apply as for `.test` sites, but nothing
+> more: there is no login in front of it.
+
+The generated config is `etc\nginx\sites\_path-<name>.conf` (add `# tomahawk:keep` to hand-tune it).
+
 ## Per-site databases and logs
 
 - In a site's settings, **Create database** makes a PostgreSQL, MariaDB or MySQL database and user just for that
