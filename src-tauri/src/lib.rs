@@ -470,6 +470,215 @@ async fn pick_file(app: AppHandle, filter_name: Option<String>, extensions: Opti
     Ok(picked.map(|p| p.to_string()))
 }
 
+// ------------------------------------------------------------------ TomaCraft
+
+use tomahawk_core::craft;
+
+#[tauri::command]
+async fn tomacraft_enable(state: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    blocking(&state, move |e| e.set_tomacraft(on)).await
+}
+
+#[tauri::command]
+async fn craft_servers(state: State<'_, AppState>) -> CmdResult<Vec<craft::ServerInfo>> {
+    blocking(&state, |e| Ok(e.craft_servers())).await
+}
+
+#[tauri::command]
+async fn craft_versions(state: State<'_, AppState>, loader: String) -> CmdResult<Vec<String>> {
+    blocking(&state, move |_| {
+        let l = craft::Loader::parse(&loader).ok_or_else(|| anyhow::anyhow!("unknown server type {loader}"))?;
+        craft::sources::versions(l)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn craft_create(state: State<'_, AppState>, req: craft::CreateRequest) -> CmdResult<String> {
+    blocking(&state, move |e| e.craft().create(req)).await
+}
+
+#[tauri::command]
+async fn craft_import_folder(state: State<'_, AppState>, path: String, name: Option<String>, copy: bool) -> CmdResult<String> {
+    blocking(&state, move |e| craft::import::folder(e.craft(), std::path::Path::new(&path), name.as_deref(), copy)).await
+}
+
+#[tauri::command]
+async fn craft_import_mrpack(state: State<'_, AppState>, path: String, name: Option<String>, eula: bool) -> CmdResult<String> {
+    blocking(&state, move |e| craft::import::mrpack(e.craft(), std::path::Path::new(&path), name.as_deref(), eula)).await
+}
+
+#[tauri::command]
+async fn craft_import_modrinth(state: State<'_, AppState>, project: String, eula: bool) -> CmdResult<String> {
+    blocking(&state, move |e| craft::import::modrinth_pack(e.craft(), &project, eula)).await
+}
+
+#[tauri::command]
+async fn craft_import_pack(state: State<'_, AppState>, path: String, name: Option<String>, eula: bool) -> CmdResult<String> {
+    blocking(&state, move |e| craft::import::server_pack(e.craft(), std::path::Path::new(&path), name.as_deref(), eula)).await
+}
+
+#[tauri::command]
+async fn craft_start(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().start(&id)).await
+}
+
+#[tauri::command]
+async fn craft_stop(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().stop(&id)).await
+}
+
+#[tauri::command]
+async fn craft_restart(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().restart(&id)).await
+}
+
+#[tauri::command]
+async fn craft_kill(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().kill(&id)).await
+}
+
+#[tauri::command]
+async fn craft_console(state: State<'_, AppState>, id: String, after: u64) -> CmdResult<craft::ConsoleChunk> {
+    blocking(&state, move |e| Ok(e.craft().console(&id, after))).await
+}
+
+#[tauri::command]
+async fn craft_send(state: State<'_, AppState>, id: String, command: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().send_from_console(&id, &command)).await
+}
+
+#[tauri::command]
+async fn craft_accept_eula(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().accept_eula(&id)).await
+}
+
+#[tauri::command]
+async fn craft_clear_error(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| {
+        e.craft().clear_error(&id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn craft_update(state: State<'_, AppState>, id: String, update: craft::ServerUpdate) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().update(&id, update)).await
+}
+
+#[tauri::command]
+async fn craft_properties(state: State<'_, AppState>, id: String) -> CmdResult<Vec<(String, String)>> {
+    blocking(&state, move |e| e.craft().properties(&id)).await
+}
+
+#[tauri::command]
+async fn craft_set_properties(state: State<'_, AppState>, id: String, changes: Vec<(String, String)>) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().set_properties(&id, changes)).await
+}
+
+#[tauri::command]
+async fn craft_change_version(state: State<'_, AppState>, id: String, version: String) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().change_version(&id, &version)).await
+}
+
+#[tauri::command]
+async fn craft_remove(state: State<'_, AppState>, id: String, delete_files: bool) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft().remove(&id, delete_files)).await
+}
+
+#[tauri::command]
+async fn craft_jars(state: State<'_, AppState>, id: String) -> CmdResult<Vec<String>> {
+    blocking(&state, move |e| Ok(craft::import::list_jars(&e.craft().server(&id)?.path))).await
+}
+
+#[tauri::command]
+async fn craft_players(state: State<'_, AppState>, id: String) -> CmdResult<craft::players::PlayerLists> {
+    blocking(&state, move |e| craft::players::lists(e.craft(), &id)).await
+}
+
+#[tauri::command]
+async fn craft_player(state: State<'_, AppState>, id: String, action: String, name: String, reason: Option<String>) -> CmdResult<String> {
+    blocking(&state, move |e| craft::players::act(e.craft(), &id, &action, &name, reason.as_deref().unwrap_or(""))).await
+}
+
+#[tauri::command]
+async fn craft_backups(state: State<'_, AppState>, id: String) -> CmdResult<Vec<craft::backup::BackupFile>> {
+    blocking(&state, move |e| craft::backup::list(e.craft(), &id)).await
+}
+
+#[tauri::command]
+async fn craft_backup(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    blocking(&state, move |e| craft::backup::start(e.craft(), &id, false)).await
+}
+
+#[tauri::command]
+async fn craft_restore(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
+    blocking(&state, move |e| craft::backup::restore(e.craft(), &id, &name)).await
+}
+
+#[tauri::command]
+async fn craft_backup_delete(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
+    blocking(&state, move |e| craft::backup::delete(e.craft(), &id, &name)).await
+}
+
+#[tauri::command]
+async fn craft_addons(state: State<'_, AppState>, id: String) -> CmdResult<Vec<craft::modrinth::Installed>> {
+    blocking(&state, move |e| craft::modrinth::installed(e.craft(), &id)).await
+}
+
+#[tauri::command]
+async fn craft_addon_search(state: State<'_, AppState>, id: String, query: String, offset: u32) -> CmdResult<craft::modrinth::Page> {
+    blocking(&state, move |e| craft::modrinth::search(e.craft(), &id, &query, offset)).await
+}
+
+#[tauri::command]
+async fn craft_addon_install(state: State<'_, AppState>, id: String, project: String) -> CmdResult<()> {
+    blocking(&state, move |e| craft::modrinth::install(e.craft(), &id, &project)).await
+}
+
+#[tauri::command]
+async fn craft_addon_remove(state: State<'_, AppState>, id: String, file: String) -> CmdResult<()> {
+    blocking(&state, move |e| craft::modrinth::remove(e.craft(), &id, &file)).await
+}
+
+#[tauri::command]
+async fn craft_addon_toggle(state: State<'_, AppState>, id: String, file: String, enabled: bool) -> CmdResult<()> {
+    blocking(&state, move |e| craft::modrinth::set_enabled(e.craft(), &id, &file, enabled)).await
+}
+
+#[tauri::command]
+async fn craft_modpacks(state: State<'_, AppState>, query: String, offset: u32) -> CmdResult<craft::modrinth::Page> {
+    blocking(&state, move |_| craft::modrinth::search_modpacks(&query, offset)).await
+}
+
+#[tauri::command]
+async fn craft_set_bridge(state: State<'_, AppState>, id: String, bridge: Option<craft::Bridge>) -> CmdResult<()> {
+    blocking(&state, move |e| e.craft_set_bridge(&id, bridge)).await
+}
+
+#[tauri::command]
+async fn craft_java(state: State<'_, AppState>) -> CmdResult<Vec<(u32, String)>> {
+    blocking(&state, |e| Ok(craft::java::installed(e.layout()))).await
+}
+
+#[tauri::command]
+async fn craft_java_remove(state: State<'_, AppState>, major: u32) -> CmdResult<()> {
+    blocking(&state, move |e| {
+        let in_use = e
+            .craft()
+            .running_ids()
+            .iter()
+            .filter_map(|id| e.craft().server(id).ok())
+            .any(|s| s.java_major_offline() == major);
+        if in_use {
+            anyhow::bail!("a running server uses Java {major}");
+        }
+        craft::java::remove(e.layout(), major)
+    })
+    .await
+}
+
 // ------------------------------------------------------------------ updates
 
 #[derive(serde::Serialize)]
@@ -690,6 +899,43 @@ pub fn run() {
             site_db_create,
             site_db_drop,
             site_log,
+            tomacraft_enable,
+            craft_servers,
+            craft_versions,
+            craft_create,
+            craft_import_folder,
+            craft_import_mrpack,
+            craft_import_modrinth,
+            craft_import_pack,
+            craft_start,
+            craft_stop,
+            craft_restart,
+            craft_kill,
+            craft_console,
+            craft_send,
+            craft_accept_eula,
+            craft_clear_error,
+            craft_update,
+            craft_properties,
+            craft_set_properties,
+            craft_change_version,
+            craft_remove,
+            craft_jars,
+            craft_players,
+            craft_player,
+            craft_backups,
+            craft_backup,
+            craft_restore,
+            craft_backup_delete,
+            craft_addons,
+            craft_addon_search,
+            craft_addon_install,
+            craft_addon_remove,
+            craft_addon_toggle,
+            craft_modpacks,
+            craft_set_bridge,
+            craft_java,
+            craft_java_remove,
             site_error_counts,
             dns_disable,
             dns_test,

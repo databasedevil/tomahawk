@@ -22,6 +22,7 @@ downloaded on demand from their official sources.
 | **Admin tools** | Adminer (all three databases) and phpMyAdmin (MariaDB/MySQL), both off by default. |
 | **Command line** | “Open terminal” in any site with its PHP, Node, Composer and Git first on PATH. Optionally adds `php`, `composer`, `node`, `npm` to your user PATH. |
 | **Tray** | Closing the window keeps Tomahawk and your services running in the tray. |
+| **TomaCraft** | Optional: Minecraft servers (Java and Bedrock) with backups, a Modrinth browser, a player panel and a Discord relay. |
 
 ## TomaCord: Discord bots
 
@@ -47,6 +48,40 @@ The **TomaCord** screen creates, imports and runs Discord bots on Tomahawk's Nod
 
 TomaCord bots live in `C:\Tomahawk\bots\<name>\` (`tomacord.json`, `commands\`, `functions\`, `data.json`).
 The runtime and discord.js 14 are installed once into `bots\_runtime` the first time a bot starts.
+
+## TomaCraft: Minecraft servers
+
+Turn it on in **Components → Extras → TomaCraft**; it then appears in the sidebar.
+
+- **Create** a Vanilla, Paper, Purpur, Fabric, Forge, NeoForge or Bedrock server: pick the type and Minecraft
+  version (looked up live from Mojang, PaperMC, Purpur, Fabric, Forge, NeoForge), the memory, and a new or
+  existing world (a world folder or .zip, e.g. from `%APPDATA%\.minecraft\saves`). The Minecraft EULA has to be
+  accepted; Tomahawk writes `eula.txt` for you. Java servers get the right Java automatically (Eclipse Temurin
+  8/11/17/21/25 from Adoptium, kept in `bin\java\<major>`); Forge and NeoForge run their own installers.
+- **Import** an existing server folder (used where it is, or copied in), a **Modrinth modpack** (search Modrinth,
+  or open a `.mrpack`; only server-side files are downloaded, each checked against its hash), or a **CurseForge
+  server pack** `.zip` (Forge/NeoForge installers and ServerPackCreator `variables.txt` are handled). The type and
+  version are detected from the files.
+- **Console**: live output, commands with history. **Start/Stop/Restart** send `stop` so the world is saved;
+  a server that crashes after starting is restarted (up to 3 times in 10 minutes). Quitting or updating Tomahawk
+  stops servers the same way, and an update starts them again afterwards.
+- **Players**: who's online (kick, op, ban), allow list (on/off, add/remove), operators and bans. While a Java
+  server is stopped the files are edited directly (UUIDs from Mojang).
+- **Plugins / Mods** (Paper, Purpur, Fabric, Forge, NeoForge): search Modrinth for ones that fit the server's
+  loader and version, install with required dependencies, turn off or remove.
+- **Backups**: on demand or every few hours (skipped when nobody played), keeping the last N; safe while the
+  server runs (`save-off`/`save-all flush` on Java, `save hold`/`save query` on Bedrock). **Restore** backs up the
+  current world first. Backups are in `C:\Tomahawk\minecraft-backups\<server>\`.
+- **Discord**: relay a server to a channel through a TomaCord bot: chat both ways, joins, leaves, deaths,
+  advancements and start/stop, plus a `/minecraft` command that shows who's online. Chat from Discord needs the
+  bot's *Message Content* intent. Bedrock servers don't log in-game chat, so only Discord → game chat works there.
+- **Settings**: memory, Java version, extra JVM arguments, port, start with *Start all*, and the common
+  `server.properties` options (plus every other key). **Change version** installs another Minecraft version in
+  place (back up first: worlds can't be downgraded).
+
+Servers live in `C:\Tomahawk\minecraft\<server>\`; their consoles are also logged to `logs\tomacraft\`.
+Windows asks once whether Java (or the Bedrock server) may accept connections; allow it on private networks so
+friends on your network can join at the address shown in the server's page.
 
 ## Site names without admin prompts
 
@@ -120,6 +155,8 @@ C:\Tomahawk
 ├─ etc\php\<version>\php.ini    yours to edit; Tomahawk won't overwrite it
 ├─ etc\tls\                     local CA and site certificates
 ├─ logs\                        service logs (also shown in the app)
+├─ minecraft\<server>\          TomaCraft servers
+├─ minecraft-backups\<server>\  their backups
 ├─ www\                         your sites
 └─ tomahawk.json                settings
 ```
@@ -199,5 +236,6 @@ ui/                     Svelte interface
 
 ## Licensing of bundled components
 
-Tomahawk does not ship Nginx, PHP, the databases, Node.js, Composer, Git, Adminer or phpMyAdmin. Each user's
+Tomahawk does not ship Nginx, PHP, the databases, Node.js, Composer, Git, Adminer, phpMyAdmin, Java or any
+Minecraft server software. Each user's
 copy downloads them from the source above, under that project's own license.

@@ -13,9 +13,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 sysinfo = "0.33"
 walkdir = "2"
-time = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
 trash = "5"
 sha2 = "0.10"
+sha1 = "0.10"
 regex = "1"
 base64 = "0.22"
 

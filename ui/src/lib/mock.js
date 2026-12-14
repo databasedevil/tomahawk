@@ -30,6 +30,7 @@ const state = {
     path_integration: true,
     auto_update: true,
     dns_server: true,
+    tomacraft: true,
     sites: { legacy: { php: "8.2.29", https: null, docroot: null }, docs: { parked: true } },
   },
   bots: [
@@ -160,6 +161,46 @@ const releases = {
   phpmyadmin: [["5.2.3", "Latest"]],
 };
 
+
+// ---- TomaCraft demo data
+const craftBase = { loader_version: null, last_error: null, eula_needed: false, motd: null, pid: null, uptime_secs: 0, java: null, jvm_args: "", jar: null,
+  auto_start: false, restart_on_crash: true, adopted: false, bridge: null, cpu: null, memory_used: null, job: null, players: [], lan_address: null,
+  backups: { enabled: true, every_hours: 6, keep: 10, only_if_played: true } };
+const craft = {
+  servers: [
+    { ...craftBase, id: "survival", name: "Survival", path: "C:\\Tomahawk\\minecraft\\survival", backups_path: "C:\\Tomahawk\\minecraft-backups\\survival",
+      loader: "paper", loader_label: "Paper", mc_version: "1.21.11", loader_version: "142", state: "running", players: ["Steve", "Alex_09"], max_players: 20,
+      port: 25565, lan_address: "192.168.1.24", motd: "The Den · Survival", pid: 4242, uptime_secs: 15840, memory_mb: 4096, java_auto: 21, auto_start: true,
+      addons: "plugins", cpu: 7.4, memory_used: 2.6 * GB, bridge: { bot: "helper", channel_id: "123456789012345678", chat: true, events: true } },
+    { ...craftBase, id: "create-mod", name: "Create Mod", path: "C:\\Tomahawk\\minecraft\\create-mod", backups_path: "C:\\Tomahawk\\minecraft-backups\\create-mod",
+      loader: "neoforge", loader_label: "NeoForge", mc_version: "1.21.1", loader_version: "21.1.77", state: "stopped", max_players: 10, port: 25566,
+      lan_address: "192.168.1.24:25566", memory_mb: 6144, java_auto: 21, addons: "mods" },
+    { ...craftBase, id: "family-bedrock", name: "Family (Bedrock)", path: "C:\\Tomahawk\\minecraft\\family-bedrock", backups_path: "C:\\Tomahawk\\minecraft-backups\\family-bedrock",
+      loader: "bedrock", loader_label: "Bedrock", mc_version: "1.26.70.3", state: "stopped", max_players: 10, port: 19132, lan_address: "192.168.1.24:19132",
+      memory_mb: 0, java_auto: 21, addons: null },
+    { ...craftBase, id: "skyblock", name: "Skyblock", path: "C:\\Tomahawk\\minecraft\\skyblock", backups_path: "C:\\Tomahawk\\minecraft-backups\\skyblock",
+      loader: "fabric", loader_label: "Fabric", mc_version: "26.4", state: "busy", job: "Downloading Java 25… 64%", max_players: null, port: 25567,
+      lan_address: "192.168.1.24:25567", memory_mb: 2048, java_auto: 25, addons: "mods" },
+  ],
+  console: [
+    "[18:41:02] [Server thread/INFO]: Starting minecraft server version 1.21.11",
+    "[18:41:02] [Server thread/INFO]: Loading properties",
+    "[18:41:03] [Server thread/INFO]: Starting Minecraft server on *:25565",
+    "[18:41:05] [Server thread/INFO]: Preparing level \"world\"",
+    "[18:41:09] [Server thread/INFO]: Done (6.214s)! For help, type \"help\"",
+    "[18:52:30] [Server thread/INFO]: Steve joined the game",
+    "[18:52:41] [Server thread/INFO]: <Steve> anyone up for the nether?",
+    "[18:53:02] [Server thread/INFO]: Alex_09 joined the game",
+    "[18:53:10] [Server thread/INFO]: <Alex_09> omw",
+    "[18:53:12] [Server thread/INFO]: [Discord] <Ann> bring me some quartz!",
+    "[19:02:44] [Server thread/INFO]: Steve has made the advancement [We Need to Go Deeper]",
+    "[19:05:19] [Server thread/INFO]: Alex_09 was blown up by Creeper",
+  ],
+  props: [["motd", "The Den · Survival"], ["gamemode", "survival"], ["difficulty", "normal"], ["max-players", "20"], ["online-mode", "true"], ["pvp", "true"],
+    ["white-list", "false"], ["view-distance", "10"], ["simulation-distance", "10"], ["level-name", "world"], ["level-seed", ""], ["server-port", "25565"],
+    ["spawn-protection", "16"], ["allow-flight", "false"], ["hardcore", "false"], ["enable-command-block", "false"]],
+};
+
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function mock(cmd, args) {
@@ -194,6 +235,29 @@ export async function mock(cmd, args) {
     case "site_db_create": await wait(700); return { engine: args.engine, host: "127.0.0.1", port: 5432, name: args.site.replace(/-/g, "_"), user: args.site.replace(/-/g, "_"), password: "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e", dsn: `pgsql:host=127.0.0.1;port=5432;dbname=${args.site.replace(/-/g, "_")}`, adminer_url: null };
     case "site_log": return args.kind === "php" ? "[13-Dec-2026 18:02:11 UTC] PHP Fatal error:  Uncaught Error: Call to undefined function cart_total() in C:\\Tomahawk\\www\\acme-store\\app\\Checkout.php:42\n[13-Dec-2026 18:05:40 UTC] PHP Warning:  Undefined array key \"sku\" in C:\\Tomahawk\\www\\acme-store\\app\\Cart.php on line 17" : "127.0.0.1 - - [13/Dec/2026:18:05:40 +0000] \"GET / HTTP/2.0\" 200 5120";
     case "dns_test": await wait(400); return "Windows resolves *.test to this computer through Tomahawk.";
+    case "tomacraft_enable": state.settings.tomacraft = args.on; return null;
+    case "craft_servers": return structuredClone(craft.servers);
+    case "craft_versions": await wait(300); return args.loader === "bedrock" ? ["1.26.70.3"] : ["26.4", "26.3", "26.2", "26.1.2", "1.21.11", "1.21.10", "1.21.8", "1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2"];
+    case "craft_create": { const id = args.req.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"); craft.servers.push({ ...craftBase, id, name: args.req.name, path: `C:\\Tomahawk\\minecraft\\${id}`, backups_path: "", loader: args.req.loader, loader_label: args.req.loader, mc_version: args.req.mc_version, state: "busy", job: "Downloading… 12%", port: 25568, memory_mb: args.req.memory_mb || 2048, java_auto: 21, addons: null }); return id; }
+    case "craft_start": { const x = craft.servers.find((v) => v.id === args.id); if (x) { x.state = "running"; x.pid = 1; } return null; }
+    case "craft_stop": { const x = craft.servers.find((v) => v.id === args.id); if (x) { x.state = "stopped"; x.pid = null; x.players = []; } return null; }
+    case "craft_console": return args.after > 0 ? { lines: [], next: craft.console.length } : { lines: craft.console.map((l, i) => [i + 1, l]), next: craft.console.length };
+    case "craft_properties": return structuredClone(craft.props);
+    case "craft_jars": return ["paper.jar"];
+    case "craft_players": return { online: ["Steve", "Alex_09"], running: true, bedrock: false, allow_list_on: true, allow_list: ["Alex_09", "Ann_B", "Steve"], ops: ["Steve"], banned: [{ name: "Griefer42", reason: "Burned down spawn" }], can_ban: true };
+    case "craft_backups": return [
+      { name: "survival 2026-12-13 18-00-00 auto.zip", size: 182 * MB, created: 1797202800, auto: true },
+      { name: "survival 2026-12-13 12-00-00 auto.zip", size: 179 * MB, created: 1797181200, auto: true },
+      { name: "survival 2026-12-12 21-14-09 manual.zip", size: 171 * MB, created: 1797127000, auto: false } ];
+    case "craft_addons": return [
+      { file: "EssentialsX-2.21.2.jar", title: "EssentialsX", version: "2.21.2", project_id: "hXiIvTyT", enabled: true, size: 1.2 * MB },
+      { file: "LuckPerms-Bukkit-5.5.17.jar", title: "LuckPerms", version: "5.5.17", project_id: "Vebnzrzj", enabled: true, size: 2.1 * MB },
+      { file: "Chunky-Bukkit-1.4.40.jar", title: "Chunky", version: "1.4.40", project_id: "fALzjamp", enabled: false, size: 0.3 * MB } ];
+    case "craft_addon_search": case "craft_modpacks": await wait(400); return { total: 3, hits: [
+      { project_id: "a1", slug: "worldedit", title: args.query ? `${args.query} (top match)` : "WorldEdit", description: "In-game map editor: build, sculpt and fix terrain quickly.", author: "EngineHub", icon_url: null, downloads: 9400000, installed: false },
+      { project_id: "Vebnzrzj", slug: "luckperms", title: "LuckPerms", description: "A permissions plugin for Minecraft servers.", author: "Luck", icon_url: null, downloads: 6100000, installed: true },
+      { project_id: "a3", slug: "coreprotect", title: "CoreProtect", description: "Fast, efficient block logging, rollback and restore.", author: "Intelli", icon_url: null, downloads: 2300000, installed: false } ] };
+    case "craft_java": return [[21, "jdk-21.0.13.1+2"], [25, "jdk-25.0.1+8"]];
     case "bots": return structuredClone(state.bots);
     case "bot_manifest": return structuredClone({ ...state.manifest, name: state.bots.find((b) => b.id === args.id)?.name ?? "Bot" });
     case "bot_save_manifest": state.manifest = args.manifest; await wait(300); return args.manifest;

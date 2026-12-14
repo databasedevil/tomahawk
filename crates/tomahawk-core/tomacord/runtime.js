@@ -51,6 +51,12 @@ for (const f of functions) {
   if (f.event === "member_join" || f.event === "member_leave") intents.add(I.GuildMembers);
   if (f.event === "reaction_add") [I.GuildMessages, I.GuildMessageReactions].forEach((x) => intents.add(x));
 }
+// TomaCraft: Minecraft servers this bot relays (set by Tomahawk).
+const bridges = (() => {
+  try { return JSON.parse(process.env.TOMACRAFT_BRIDGES || "[]").filter((b) => b && b.server && b.channel && b.dir); }
+  catch { return []; }
+})();
+if (bridges.some((b) => b.chat)) [I.GuildMessages, I.MessageContent].forEach((x) => intents.add(x));
 
 const client = new Client({
   intents: [...intents],
@@ -286,6 +292,93 @@ for (const f of functions) {
         setInterval(() => runFunction(f, [], { defaultChannelId: f.channel_id }), ms);
       });
       break;
+  }
+}
+
+// ---------------------------------------------------------------- TomaCraft bridge
+// Tomahawk appends game events to <server>.out.jsonl; Discord messages go to <server>.in.jsonl.
+// A queue is taken by renaming it first, so half-written lines are never read.
+if (bridges.length) {
+  const esc = (t) => String(t ?? "").replace(/([\\*_~`|>#\[\]()<-])/g, "\\$1").replace(/@/g, "@\u200b");
+  const take = (file) => {
+    const tmp = file + ".taking";
+    try { fs.renameSync(file, tmp); } catch { return []; }
+    let text = "";
+    try { text = fs.readFileSync(tmp, "utf8"); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+    return text.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  };
+  const line = (b, e) => {
+    switch (e.kind) {
+      case "chat": return b.chat ? `**${esc(e.player)}**: ${esc(e.text)}` : null;
+      case "join": return b.events ? `📥 **${esc(e.player)}** joined ${esc(b.name)}` : null;
+      case "leave": return b.events ? `📤 **${esc(e.player)}** left ${esc(b.name)}` : null;
+      case "death": return b.events ? `💀 ${esc(e.text)}` : null;
+      case "advancement": return b.events ? `🏆 ${esc(e.text)}` : null;
+      case "start": return b.events ? `🟢 **${esc(b.name)}** is online` : null;
+      case "stop": return b.events ? `🔴 **${esc(b.name)}** stopped` : null;
+      case "crash": return b.events ? `⚠️ **${esc(b.name)}** stopped unexpectedly` : null;
+      default: return null;
+    }
+  };
+  const outFile = (b) => path.join(b.dir, `${b.server}.out.jsonl`);
+  const relay = async () => {
+    for (const b of bridges) {
+      const lines = take(outFile(b)).map((e) => line(b, e)).filter(Boolean);
+      if (!lines.length) continue;
+      let ch;
+      try { ch = await client.channels.fetch(b.channel); } catch (e) { log(`TomaCraft: can't open channel ${b.channel}: ${e.message || e}`); continue; }
+      let buf = "";
+      const flush = async () => { if (buf) { try { await ch.send({ content: buf, allowedMentions: { parse: [] } }); } catch (e) { log(`TomaCraft: sending to ${b.channel} failed: ${e.message || e}`); } buf = ""; } };
+      for (const l of lines) {
+        if (buf.length + l.length + 1 > 1900) await flush();
+        buf += (buf ? "\n" : "") + l.slice(0, 1900);
+      }
+      await flush();
+    }
+  };
+  client.once(Events.ClientReady, () => {
+    for (const b of bridges) take(outFile(b)); // skip what happened while the bot was off
+    log(`TomaCraft: relaying ${bridges.map((b) => b.name).join(", ")}`);
+    let busy = false;
+    setInterval(async () => { if (busy) return; busy = true; try { await relay(); } finally { busy = false; } }, 1500);
+  });
+  client.on(Events.MessageCreate, (message) => {
+    if (!message.author || message.author.bot || message.webhookId) return;
+    for (const b of bridges) {
+      if (!b.chat || (message.channelId || (message.channel && message.channel.id)) !== b.channel) continue;
+      let text = String(message.cleanContent ?? message.content ?? "").replace(/\s+/g, " ").trim();
+      if (message.attachments && message.attachments.size) text = (text + " [attachment]").trim();
+      if (!text) continue;
+      const author = (message.member && message.member.displayName) || message.author.globalName || message.author.username;
+      try {
+        fs.appendFileSync(path.join(b.dir, `${b.server}.in.jsonl`), JSON.stringify({ author: String(author).slice(0, 32), text: text.slice(0, 240) }) + "\n");
+      } catch (e) { log(`TomaCraft: couldn't pass a message on: ${e.message || e}`); }
+    }
+  });
+  // /minecraft: who's online on each relayed server.
+  if (!handlers.has("minecraft")) {
+    definitions.push({ name: "minecraft", description: "Minecraft server status" });
+    handlers.set("minecraft", {
+      code: async (interaction) => {
+        const embeds = bridges.slice(0, 10).map((b) => {
+          let st = {};
+          try { st = JSON.parse(fs.readFileSync(path.join(b.dir, `${b.server}.status.json`), "utf8")); } catch {}
+          const online = st.state === "running";
+          const players = Array.isArray(st.players) ? st.players : [];
+          return {
+            title: st.name || b.name,
+            color: online ? 0x3ba55c : 0x99aab5,
+            description: online
+              ? `🟢 Online · ${players.length}${st.max ? `/${st.max}` : ""} players`
+              : st.state === "starting" ? "🟡 Starting…" : "🔴 Offline",
+            fields: online && players.length ? [{ name: "Players", value: players.map(esc).join(", ").slice(0, 1000) }] : [],
+            footer: st.version ? { text: `${st.loader || "Minecraft"} ${st.version}` } : undefined,
+          };
+        });
+        await interaction.reply({ embeds, allowedMentions: { parse: [] } });
+      },
+    });
   }
 }
 

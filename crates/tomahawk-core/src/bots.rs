@@ -781,6 +781,7 @@ pub fn spawn(
     entry: &BotEntry,
     node_dir: &Path,
     token: &str,
+    extra_env: &[(String, String)],
 ) -> Result<Child> {
     let (o, e) = log_stdio(layout, id)?;
     log_line(layout, id, &format!("Starting {id}"));
@@ -840,6 +841,7 @@ pub fn spawn(
         .env("DISCORD_TOKEN", token)
         .env("FORCE_COLOR", "0")
         .env("NO_COLOR", "1")
+        .envs(extra_env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(o)
         .stderr(e);

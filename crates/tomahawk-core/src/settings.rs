@@ -114,6 +114,9 @@ pub struct Settings {
     /// TomaCord bots by id.
     pub bots: BTreeMap<String, crate::bots::BotEntry>,
 
+    /// TomaCraft (Minecraft servers) is turned on: its screen shows in the sidebar.
+    pub tomacraft: bool,
+
     /// Folder served at /_shared/ on every site (None = `<www>\\_shared` if it exists).
     pub shared_dir: Option<PathBuf>,
     /// Settings format version, for one-time upgrades of older settings files.
@@ -180,6 +183,7 @@ impl Settings {
             dns_server: false,
             sites: BTreeMap::new(),
             bots: BTreeMap::new(),
+            tomacraft: false,
             shared_dir: None,
             settings_version: SETTINGS_VERSION,
         }

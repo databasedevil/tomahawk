@@ -10,19 +10,22 @@
   import Components from "./views/Components.svelte";
   import Logs from "./views/Logs.svelte";
   import TomaCord from "./views/TomaCord.svelte";
+  import TomaCraft from "./views/TomaCraft.svelte";
   import SettingsView from "./views/Settings.svelte";
 
   onMount(startPolling);
 
-  const nav = [
+  const nav = $derived([
     ["dashboard", "Dashboard", "dashboard"],
     ["sites", "Sites", "sites"],
     ["databases", "Databases", "database"],
     ["tomacord", "TomaCord", "bot"],
+    ...(app.settings?.tomacraft ? [["tomacraft", "TomaCraft", "cube"]] : []),
     ["components", "Components", "box"],
     ["logs", "Logs", "logs"],
     ["settings", "Settings", "settings"],
-  ];
+  ]);
+  const craftRunning = $derived(o?.services.filter((s) => s.group === "craft" && s.running).length ?? 0);
 
   const o = $derived(app.overview);
   const anyRunning = $derived(o?.services.some((s) => s.running && s.group !== "php"));
@@ -47,6 +50,7 @@
           <Icon name={icon} /> <span>{label}</span>
           {#if id === "components" && installing}<span class="badge">{installing}</span>{/if}
           {#if id === "sites" && app.sites.length}<span class="count">{app.sites.length}</span>{/if}
+          {#if id === "tomacraft" && craftRunning}<span class="count live">{craftRunning} on</span>{/if}
         </button>
       {/each}
     </nav>
@@ -80,6 +84,7 @@
     {:else if app.view === "databases"}<Databases />
     {:else if app.view === "components"}<Components />
     {:else if app.view === "tomacord"}<TomaCord />
+    {:else if app.view === "tomacraft"}<TomaCraft />
     {:else if app.view === "logs"}<Logs />
     {:else if app.view === "settings"}<SettingsView />{/if}
   </main>
@@ -117,6 +122,7 @@
   nav span { flex: 1; }
   .badge { flex: none !important; min-width: 18px; height: 18px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 11px; display: grid; place-items: center; padding: 0 5px; }
   .count { flex: none !important; font-size: 12px; color: var(--text-3); }
+  .count.live { color: var(--ok); }
   .sys { padding: 12px 10px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); display: grid; gap: 5px; margin-bottom: 8px; font-size: 12px; }
   .sys-row { display: flex; justify-content: space-between; color: var(--text-3); }
   .sys-row b { color: var(--text-2); font-weight: 600; }

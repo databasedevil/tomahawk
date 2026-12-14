@@ -7,7 +7,7 @@ use crate::monitor::{DiskCache, Monitor, SystemUsage};
 use crate::settings::{DbEngine, Settings, SiteOverride};
 use crate::shims::ShimTargets;
 use crate::sites::Site;
-use crate::{bots, hosts, install, nginx, php, services, shims, tls};
+use crate::{bots, craft, hosts, install, nginx, php, services, shims, tls};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -67,6 +67,8 @@ pub struct Engine {
     sink: Arc<dyn EventSink>,
     /// Running TomaCord bots by id.
     bots: Mutex<BTreeMap<String, bots::BotProc>>,
+    /// TomaCraft: Minecraft servers.
+    craft: Arc<craft::Craft>,
     /// Bots Tomahawk stopped restarting, and why.
     bot_problems: Mutex<BTreeMap<String, String>>,
     /// The built-in name server, when on.
@@ -127,7 +129,9 @@ impl Engine {
         layout.ensure(&settings.www_dir)?;
         settings.save(&layout.settings_file())?;
 
+        let craft = craft::Craft::open(layout.clone(), sink.clone());
         let engine = Arc::new(Self {
+            craft,
             layout,
             settings: RwLock::new(settings),
             monitor: Mutex::new(Monitor::new()),
@@ -158,10 +162,18 @@ impl Engine {
                 .and_then(|v| v.get("bots").cloned())
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let servers: Vec<String> = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("craft").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
             let e = engine.clone();
             std::thread::spawn(move || {
                 for id in bots {
                     let _ = e.bot_start(&id);
+                }
+                for id in servers {
+                    let _ = e.craft.start(&id);
                 }
             });
         }
@@ -222,6 +234,7 @@ impl Engine {
         // These change only through their own actions (each needs an admin or Windows prompt).
         new.dns_server = old.dns_server;
         new.ca_trusted = old.ca_trusted;
+        new.tomacraft = old.tomacraft;
         self.layout.ensure(&new.www_dir)?;
         new.save(&self.layout.settings_file())?;
         *self.settings.write().unwrap() = new.clone();
@@ -1364,11 +1377,14 @@ include __DIR__ . '/adminer.php';
     /// the processes that belong to the app. Nginx and the databases keep running.
     pub fn prepare_for_update(&self) -> Result<()> {
         let running: Vec<String> = self.bots.lock().unwrap().keys().cloned().collect();
+        let servers = self.craft.running_ids();
         std::fs::create_dir_all(self.layout.tmp())?;
         std::fs::write(
             self.layout.tmp().join("resume.json"),
-            json!({ "bots": running }).to_string(),
+            json!({ "bots": running, "craft": servers }).to_string(),
         )?;
+        // Minecraft servers save their worlds as they stop.
+        self.craft.stop_all_wait(Duration::from_secs(60));
         for id in &running {
             let _ = self.bot_stop(id);
         }
@@ -1403,6 +1419,15 @@ include __DIR__ . '/adminer.php';
                 }
             }
         }
+        if s.tomacraft {
+            for (id, srv) in self.craft.servers() {
+                if srv.auto_start {
+                    if let Err(e) = self.craft.start(&id) {
+                        errors.push(format!("{}: {e:#}", srv.name));
+                    }
+                }
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1412,6 +1437,8 @@ include __DIR__ . '/adminer.php';
 
     pub fn stop_all(&self) -> Result<()> {
         let mut errors = Vec::new();
+        // Minecraft servers first: each saves its world as it stops.
+        self.craft.stop_all_wait(Duration::from_secs(60));
         let running: Vec<String> = self.bots.lock().unwrap().keys().cloned().collect();
         for id in running {
             let _ = self.bot_stop(&id);
@@ -1596,6 +1623,40 @@ include __DIR__ . '/adminer.php';
                     hint: Some(match entry.kind {
                         bots::BotKind::Tomacord => "TomaCord bot".into(),
                         bots::BotKind::Project => "Node.js bot project".into(),
+                    }),
+                });
+            }
+        }
+
+        // TomaCraft servers.
+        if settings.tomacraft {
+            for info in self.craft.list() {
+                let u = info.pid.map(|p| monitor.usage_tree(p)).unwrap_or_default();
+                services.push(ServiceStatus {
+                    id: format!("craft:{}", info.id),
+                    group: "craft",
+                    label: info.name.clone(),
+                    version: Some(
+                        format!("{} {}", info.loader_label, info.mc_version)
+                            .trim()
+                            .to_string(),
+                    ),
+                    installed: true,
+                    running: info.pid.is_some(),
+                    enabled: info.auto_start,
+                    ports: vec![info.port],
+                    cpu: u.cpu,
+                    memory: u.memory,
+                    processes: u.pids.len(),
+                    hint: Some(match info.state {
+                        "running" => match info.players.len() {
+                            0 => "Minecraft server · nobody online".to_string(),
+                            1 => "Minecraft server · 1 player online".to_string(),
+                            n => format!("Minecraft server · {n} players online"),
+                        },
+                        "starting" => "Minecraft server · starting…".into(),
+                        "stopping" => "Minecraft server · stopping…".into(),
+                        _ => info.job.unwrap_or_else(|| "Minecraft server".into()),
                     }),
                 });
             }
@@ -2128,7 +2189,7 @@ impl Engine {
         let token = self.token(id)?;
         let node = self.node_dir()?;
         self.bot_problems.lock().unwrap().remove(id);
-        let child = bots::spawn(&self.layout, id, &entry, &node, &token)?;
+        let child = bots::spawn(&self.layout, id, &entry, &node, &token, &self.bot_env(id))?;
         let mut procs = self.bots.lock().unwrap();
         if procs.contains_key(id) {
             let mut c = child;
@@ -2219,6 +2280,7 @@ impl Engine {
                     &entry,
                     &self.node_dir()?,
                     &self.token(&id)?,
+                    &self.bot_env(&id),
                 )?;
                 self.bots.lock().unwrap().insert(
                     id.clone(),
@@ -2292,6 +2354,86 @@ impl Drop for Engine {
                 }
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ TomaCraft
+
+impl Engine {
+    pub fn craft(&self) -> &Arc<craft::Craft> {
+        &self.craft
+    }
+
+    /// Turn the TomaCraft screen on or off (servers are left as they are).
+    pub fn set_tomacraft(&self, on: bool) -> Result<()> {
+        let mut s = self.settings();
+        s.tomacraft = on;
+        s.save(&self.layout.settings_file())?;
+        *self.settings.write().unwrap() = s;
+        self.changed();
+        Ok(())
+    }
+
+    /// Servers with their CPU and memory use.
+    pub fn craft_servers(&self) -> Vec<craft::ServerInfo> {
+        let mut list = self.craft.list();
+        let mut monitor = self.monitor.lock().unwrap();
+        monitor.refresh();
+        for s in &mut list {
+            if let Some(pid) = s.pid {
+                let u = monitor.usage_tree(pid);
+                s.cpu = Some(u.cpu);
+                s.memory_used = Some(u.memory);
+            }
+        }
+        list
+    }
+
+    /// Environment for a bot: the Minecraft servers it relays.
+    fn bot_env(&self, id: &str) -> Vec<(String, String)> {
+        let bridges = craft::bridge::for_bot(&self.craft, id);
+        if bridges.is_empty() {
+            vec![]
+        } else {
+            vec![(
+                "TOMACRAFT_BRIDGES".to_string(),
+                Value::Array(bridges).to_string(),
+            )]
+        }
+    }
+
+    /// Relay a server to a Discord channel through a TomaCord bot (None turns it off).
+    /// Bots that are running are restarted so they pick up the change.
+    pub fn craft_set_bridge(&self, id: &str, bridge: Option<craft::Bridge>) -> Result<()> {
+        let old = self.craft.server(id)?.bridge.map(|b| b.bot);
+        let bridge = match bridge {
+            Some(mut b) => {
+                b.channel_id = b.channel_id.trim().to_string();
+                let entry = self.bot_entry(&b.bot)?;
+                if entry.kind != bots::BotKind::Tomacord {
+                    bail!("only TomaCord-built bots can relay Minecraft (not Node.js projects)");
+                }
+                if !(17..=20).contains(&b.channel_id.len())
+                    || !b.channel_id.chars().all(|c| c.is_ascii_digit())
+                {
+                    bail!("paste the channel's ID (right-click the channel → Copy Channel ID; turn on Developer Mode in Discord's Advanced settings)");
+                }
+                if !b.chat && !b.events {
+                    bail!("pick chat, events or both");
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        let new = bridge.as_ref().map(|b| b.bot.clone());
+        self.craft.set_bridge(id, bridge)?;
+        let running: HashSet<String> = self.bots.lock().unwrap().keys().cloned().collect();
+        for bot in [old, new].into_iter().flatten().collect::<HashSet<_>>() {
+            if running.contains(&bot) {
+                self.bot_restart(&bot)?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -4,6 +4,7 @@
 
 pub mod bots;
 pub mod catalog;
+pub mod craft;
 pub mod dns;
 pub mod engine;
 pub mod git;

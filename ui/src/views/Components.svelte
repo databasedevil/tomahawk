@@ -54,6 +54,19 @@
     else if (next.databases[kind]) next.databases[kind].version = version;
     await act(`default-${kind}`, () => api.saveSettings(next), `${byKind[kind].label} ${version} is now the default`);
   }
+  let javas = $state([]);
+  $effect(() => {
+    if (app.settings?.tomacraft) api.craftJava().then((j) => (javas = j)).catch(() => {});
+  });
+  async function setCraft(on) {
+    await act("tomacraft", () => api.tomacraftEnable(on), on ? "TomaCraft is on. Find it in the sidebar." : "TomaCraft is hidden; your servers are kept.");
+    if (on) app.view = "tomacraft";
+  }
+  async function removeJava(major) {
+    await act(`java-${major}`, () => api.craftJavaRemove(major), `Java ${major} removed`).catch(() => {});
+    javas = await api.craftJava().catch(() => javas);
+  }
+
   async function remove(kind, version) {
     if (!confirm(`Remove ${byKind[kind].label} ${version}? Database data folders are kept.`)) return;
     await act(`rm-${kind}-${version}`, () => api.uninstall(kind, version), `${byKind[kind].label} ${version} removed`);
@@ -110,6 +123,24 @@
       {/each}
     </div>
   {/each}
+
+  <div class="section-title">Extras</div>
+  <div class="grid">
+    <div class="card comp">
+      <div class="row"><h3>TomaCraft</h3><span class="pill">Minecraft servers</span><span class="spacer"></span>
+        <button class="btn sm" class:primary={!app.settings?.tomacraft} disabled={app.busy.tomacraft} onclick={() => setCraft(!app.settings?.tomacraft)}>
+          {app.settings?.tomacraft ? "Turn off" : "Turn on"}</button></div>
+      <p class="faint blurb">Create, import and run Java (Vanilla, Paper, Purpur, Fabric, Forge, NeoForge) and Bedrock servers, with backups, a Modrinth browser, a player panel and a Discord relay through TomaCord.</p>
+      {#if app.settings?.tomacraft}
+        <div class="versions">
+          {#each javas as [major, v]}
+            <div class="ver"><span class="mono">Java {major}</span><span class="faint small">{v}</span><span class="spacer"></span>
+              <button class="icon-btn" title="Remove" disabled={app.busy[`java-${major}`]} onclick={() => removeJava(major)}><Icon name="trash" size={15} /></button></div>
+          {:else}<span class="faint none">Java is downloaded (Eclipse Temurin) the first time a server needs it.</span>{/each}
+        </div>
+      {/if}
+    </div>
+  </div>
 </div>
 
 {#if picker}

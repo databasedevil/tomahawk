@@ -51,7 +51,9 @@ jobs:
         run: cargo test -p tomahawk-core
 
       - name: Test TomaCord runtime
-        run: node crates/tomahawk-core/tomacord/test/runtime.test.js
+        run: |
+          node crates/tomahawk-core/tomacord/test/runtime.test.js
+          node crates/tomahawk-core/tomacord/test/bridge.test.js
 
       - name: Use the tag as the version
         if: startsWith(github.ref, 'refs/tags/v')
