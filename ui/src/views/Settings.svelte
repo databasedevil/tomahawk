@@ -10,6 +10,12 @@
   let gitVersion = $state("");
   let newRoot = $state("");
   let upd = $state(null); // result of a check
+  let ts = $state(null);
+  const loadTs = async () => (ts = await api.tailscale().catch(() => null));
+  async function unshare(site) {
+    await act(`unshare-${site}`, () => api.siteShare(site, "off"), `Stopped sharing ${site}`).catch(() => {});
+    loadTs();
+  }
   async function checkUpdates() {
     upd = await act("updcheck", api.updateCheck);
     if (upd && !upd.available) toast(`Tomahawk ${upd.current} is the latest version`, "ok");
@@ -18,6 +24,7 @@
     await act("updinstall", api.updateInstall).catch(() => {});
   }
 
+  onMount(loadTs);
   onMount(async () => {
     draft = structuredClone($state.snapshot(app.settings));
     info = await api.appInfo();
@@ -120,6 +127,34 @@
         <div><b>Git</b><p class="faint">Currently using: <span class="mono">{gitVersion}</span>. Git for Windows is preferred because its Credential Manager handles private repositories.</p></div>
         <div class="row"><span class="faint small">Prefer installed Git</span><Toggle checked={draft.prefer_system_git} label="Prefer installed Git" onchange={(v) => (draft.prefer_system_git = v)} /></div>
       </div>
+    </div>
+
+    <div class="section-title">Tailscale</div>
+    <div class="card panel">
+      <div class="set">
+        {#if !ts}
+          <div><b>Tailscale</b><p class="faint">Checking…</p></div>
+        {:else if ts.status.state === "not_installed"}
+          <div><b>Tailscale isn't installed</b><p class="faint">With the Tailscale app, any site can be opened from your other devices at this PC's Tailscale name over HTTPS, or given a public link with Funnel. Share a site from its settings on the Sites page.</p></div>
+          <button class="btn" onclick={() => api.openUrl("https://tailscale.com/download/windows")}><Icon name="external" size={14} /> Get Tailscale</button>
+        {:else if ts.status.state === "running"}
+          <div><b>Connected as <span class="mono">{ts.status.dns_name ?? ts.status.ips[0]}</span></b>
+            <p class="faint">{ts.status.tailnet ? `Tailnet ${ts.status.tailnet}. ` : ""}{ts.status.https ? "HTTPS certificates are on." : "HTTPS certificates aren't on yet; Tailscale asks the first time a site is shared."} {ts.status.funnel ? "Funnel (public links) is allowed." : "Funnel is turned on the first time a site is made public."}{ts.status.version ? ` Tailscale ${ts.status.version}.` : ""}</p></div>
+          <button class="btn ghost" onclick={loadTs}>Refresh</button>
+        {:else}
+          <div><b>Tailscale is {ts.status.state === "needs_login" ? "signed out" : ts.status.state === "stopped" ? "disconnected" : "not ready"}</b>
+            <p class="faint">{ts.status.detail ?? "Connect it from the Tailscale icon in the taskbar."}</p></div>
+          <div class="row">{#if ts.status.login_url}<button class="btn" onclick={() => api.openUrl(ts.status.login_url)}>Sign in</button>{/if}<button class="btn ghost" onclick={loadTs}>Check again</button></div>
+        {/if}
+      </div>
+      {#each ts?.shares ?? [] as sh}
+        <div class="set">
+          <div><b>{sh.site}</b> <span class="pill" class:accent={sh.public}>{sh.public ? "Public" : "Tailnet"}</span>
+            <p class="faint mono">{sh.url ?? `port ${sh.port}`}</p></div>
+          <div class="row">{#if sh.url}<button class="btn ghost" onclick={() => api.openUrl(sh.url)}><Icon name="external" size={14} /> Open</button>{/if}
+            <button class="btn" disabled={app.busy[`unshare-${sh.site}`]} onclick={() => unshare(sh.site)}>Stop sharing</button></div>
+        </div>
+      {/each}
     </div>
 
     <div class="section-title">Updates</div>

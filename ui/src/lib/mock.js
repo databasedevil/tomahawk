@@ -62,7 +62,7 @@ const state = {
     ],
   },
   sites: [
-    site("acme-store", "Laravel", "public", true),
+    { ...site("acme-store", "Laravel", "public", true), share: { port: 443, public: false, local_port: 18443 } },
     site("blog", "WordPress", "", true),
     { ...site("docs", "Static", "", false), parked: true },
     site("legacy", "PHP", "", true, "8.2.29"),
@@ -235,6 +235,14 @@ export async function mock(cmd, args) {
     case "site_db_create": await wait(700); return { engine: args.engine, host: "127.0.0.1", port: 5432, name: args.site.replace(/-/g, "_"), user: args.site.replace(/-/g, "_"), password: "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e", dsn: `pgsql:host=127.0.0.1;port=5432;dbname=${args.site.replace(/-/g, "_")}`, adminer_url: null };
     case "site_log": return args.kind === "php" ? "[13-Dec-2026 18:02:11 UTC] PHP Fatal error:  Uncaught Error: Call to undefined function cart_total() in C:\\Tomahawk\\www\\acme-store\\app\\Checkout.php:42\n[13-Dec-2026 18:05:40 UTC] PHP Warning:  Undefined array key \"sku\" in C:\\Tomahawk\\www\\acme-store\\app\\Cart.php on line 17" : "127.0.0.1 - - [13/Dec/2026:18:05:40 +0000] \"GET / HTTP/2.0\" 200 5120";
     case "dns_test": await wait(400); return "Windows resolves *.test to this computer through Tomahawk.";
+    case "tailscale_overview": await wait(300); return {
+      status: { installed: true, state: "running", detail: null, dns_name: "den-pc.tail1234.ts.net", ips: ["100.101.102.103"], tailnet: "den@example.com",
+        magic_dns: true, https: true, funnel: true, login_url: null, version: "1.90.1" },
+      shares: state.sites.filter((s) => s.share).map((s) => ({ site: s.name, port: s.share.port, public: s.share.public, url: `https://den-pc.tail1234.ts.net${s.share.port === 443 ? "" : ":" + s.share.port}/` })) };
+    case "site_share": { await wait(700); const s = state.sites.find((x) => x.name === args.site);
+      if (args.mode === "off") { delete s.share; return { url: null, approval_url: null, note: null }; }
+      const port = s.share?.port ?? 8443; s.share = { port, public: args.mode === "public", local_port: 18444 };
+      return { url: `https://den-pc.tail1234.ts.net${port === 443 ? "" : ":" + port}/`, approval_url: null, note: args.mode === "public" ? "Public links can take up to 10 minutes to start working." : null }; }
     case "tomacraft_enable": state.settings.tomacraft = args.on; return null;
     case "craft_servers": return structuredClone(craft.servers);
     case "craft_versions": await wait(300); return args.loader === "bedrock" ? ["1.26.70.3"] : ["26.4", "26.3", "26.2", "26.1.2", "1.21.11", "1.21.10", "1.21.8", "1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2"];

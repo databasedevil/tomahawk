@@ -64,6 +64,8 @@ pub struct SiteOverride {
     pub parked: bool,
     /// The site's own database, if one was created in Tomahawk.
     pub database: Option<crate::sitedb::SiteDb>,
+    /// Shared through Tailscale (changed only by the Share action).
+    pub share: Option<crate::tailscale::Share>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

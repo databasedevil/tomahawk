@@ -470,6 +470,18 @@ async fn pick_file(app: AppHandle, filter_name: Option<String>, extensions: Opti
     Ok(picked.map(|p| p.to_string()))
 }
 
+// ------------------------------------------------------------------ Tailscale
+
+#[tauri::command]
+async fn tailscale_overview(state: State<'_, AppState>) -> CmdResult<tomahawk_core::engine::TailscaleOverview> {
+    blocking(&state, |e| Ok(e.tailscale())).await
+}
+
+#[tauri::command]
+async fn site_share(state: State<'_, AppState>, site: String, mode: String) -> CmdResult<tomahawk_core::engine::ShareResult> {
+    blocking(&state, move |e| e.site_share(&site, &mode)).await
+}
+
 // ------------------------------------------------------------------ TomaCraft
 
 use tomahawk_core::craft;
@@ -899,6 +911,8 @@ pub fn run() {
             site_db_create,
             site_db_drop,
             site_log,
+            tailscale_overview,
+            site_share,
             tomacraft_enable,
             craft_servers,
             craft_versions,

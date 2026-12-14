@@ -69,6 +69,8 @@ pub struct Engine {
     bots: Mutex<BTreeMap<String, bots::BotProc>>,
     /// TomaCraft: Minecraft servers.
     craft: Arc<craft::Craft>,
+    /// Re-publish Tailscale shares (set when the web server starts).
+    ts_pending: std::sync::atomic::AtomicBool,
     /// Bots Tomahawk stopped restarting, and why.
     bot_problems: Mutex<BTreeMap<String, String>>,
     /// The built-in name server, when on.
@@ -132,6 +134,7 @@ impl Engine {
         let craft = craft::Craft::open(layout.clone(), sink.clone());
         let engine = Arc::new(Self {
             craft,
+            ts_pending: std::sync::atomic::AtomicBool::new(true),
             layout,
             settings: RwLock::new(settings),
             monitor: Mutex::new(Monitor::new()),
@@ -235,6 +238,10 @@ impl Engine {
         new.dns_server = old.dns_server;
         new.ca_trusted = old.ca_trusted;
         new.tomacraft = old.tomacraft;
+        // Shares change only through Share (each one touches Tailscale).
+        for (name, ov) in new.sites.iter_mut() {
+            ov.share = old.sites.get(name).and_then(|o| o.share.clone());
+        }
         self.layout.ensure(&new.www_dir)?;
         new.save(&self.layout.settings_file())?;
         *self.settings.write().unwrap() = new.clone();
@@ -558,6 +565,9 @@ impl Engine {
     pub fn delete_site(&self, name: &str) -> Result<()> {
         let site = self.site(name)?;
         trash::delete(&site.path).context("moving the site to the Recycle Bin")?;
+        if let Some(share) = &site.share {
+            let _ = crate::tailscale::unpublish(share.port);
+        }
         self.settings.write().unwrap().sites.remove(name);
         self.save_settings()?;
         self.apply_config()?;
@@ -1293,6 +1303,12 @@ include __DIR__ . '/adminer.php';
                 );
             }
             e.supervise_bots();
+            if e.ts_pending
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let e2 = e.clone();
+                std::thread::spawn(move || e2.ts_sync());
+            }
         });
     }
 
@@ -1314,6 +1330,8 @@ include __DIR__ . '/adminer.php';
                 if !self.nginx_running() {
                     services::nginx_start(&self.layout, &self.settings(), &dir)?;
                 }
+                self.ts_pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
             other => {
@@ -2434,6 +2452,202 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ Tailscale
+
+/// A shared site, for the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShareInfo {
+    pub site: String,
+    pub port: u16,
+    pub public: bool,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TailscaleOverview {
+    pub status: crate::tailscale::Status,
+    pub shares: Vec<ShareInfo>,
+}
+
+/// Result of sharing a site.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShareResult {
+    pub url: Option<String>,
+    /// Tailscale needs HTTPS/Serve/Funnel turned on first: open this, then try again.
+    pub approval_url: Option<String>,
+    /// Something to tell the person (e.g. start the web server).
+    pub note: Option<String>,
+}
+
+impl Engine {
+    fn share_list(&self, dns: Option<&str>) -> Vec<ShareInfo> {
+        self.settings()
+            .sites
+            .iter()
+            .filter_map(|(name, ov)| {
+                let sh = ov.share.as_ref()?;
+                Some(ShareInfo {
+                    site: name.clone(),
+                    port: sh.port,
+                    public: sh.public,
+                    url: dns.map(|d| crate::tailscale::url(d, sh.port)),
+                })
+            })
+            .collect()
+    }
+
+    pub fn tailscale(&self) -> TailscaleOverview {
+        let status = crate::tailscale::status();
+        let shares = self.share_list(status.dns_name.as_deref());
+        TailscaleOverview { status, shares }
+    }
+
+    /// Share a site through Tailscale: `mode` is "tailnet", "public" (Funnel) or "off".
+    pub fn site_share(&self, name: &str, mode: &str) -> Result<ShareResult> {
+        use crate::tailscale as ts;
+        let site = self.site(name)?;
+        let existing = site.share.clone();
+        if mode == "off" {
+            if let Some(sh) = existing {
+                self.settings
+                    .write()
+                    .unwrap()
+                    .sites
+                    .entry(name.to_string())
+                    .or_default()
+                    .share = None;
+                self.save_settings()?;
+                self.apply_config()?;
+                ts::unpublish(sh.port)?;
+                self.changed();
+            }
+            return Ok(ShareResult {
+                url: None,
+                approval_url: None,
+                note: None,
+            });
+        }
+        let public = match mode {
+            "public" => true,
+            "tailnet" => false,
+            other => bail!("unknown share mode {other}"),
+        };
+        let st = ts::status();
+        match st.state.as_str() {
+            "running" => {}
+            "not_installed" => bail!("Tailscale isn't installed on this PC"),
+            "needs_login" => bail!("sign in to Tailscale first (its icon in the taskbar)"),
+            "stopped" => bail!("Tailscale is disconnected; connect it from its taskbar icon"),
+            _ => bail!(
+                "Tailscale isn't ready: {}",
+                st.detail.clone().unwrap_or(st.state.clone())
+            ),
+        }
+        let dns = st.dns_name.clone().ok_or_else(|| {
+            anyhow!("turn on MagicDNS for your tailnet (Tailscale admin console → DNS)")
+        })?;
+
+        // Ports in use on the Tailscale name, other than this site's own.
+        let current = ts::current().unwrap_or_default();
+        let others: Vec<(String, ts::Share)> = self
+            .settings()
+            .sites
+            .iter()
+            .filter(|(n, _)| n.as_str() != name)
+            .filter_map(|(n, o)| o.share.clone().map(|s| (n.clone(), s)))
+            .collect();
+        let mine = existing.as_ref().map(|e| ts::target(e.local_port));
+        let mut taken: Vec<u16> = current
+            .iter()
+            .filter(|(_, (target, _))| Some(target) != mine.as_ref())
+            .map(|(p, _)| *p)
+            .collect();
+        taken.extend(others.iter().map(|(_, s)| s.port));
+        let port = match &existing {
+            Some(e)
+                if !taken.contains(&e.port) && (!public || ts::FUNNEL_PORTS.contains(&e.port)) =>
+            {
+                e.port
+            }
+            _ => ts::pick_port(public, &taken)?,
+        };
+        let local_port = match &existing {
+            Some(e) => e.local_port,
+            None => {
+                let used: Vec<u16> = others.iter().map(|(_, s)| s.local_port).collect();
+                (ts::LOCAL_BASE..ts::LOCAL_BASE + 500)
+                    .find(|p| !used.contains(p) && !crate::util::port_in_use(*p))
+                    .ok_or_else(|| anyhow!("no free local port for sharing"))?
+            }
+        };
+        if let Some(e) = &existing {
+            if e.port != port {
+                let _ = ts::unpublish(e.port);
+            }
+        }
+        let share = ts::Share {
+            port,
+            public,
+            local_port,
+        };
+        self.settings
+            .write()
+            .unwrap()
+            .sites
+            .entry(name.to_string())
+            .or_default()
+            .share = Some(share.clone());
+        self.save_settings()?;
+        self.apply_config()?;
+        self.changed();
+
+        let applied = ts::publish(&share)?;
+        let mut note = None;
+        if !self.nginx_running() {
+            note = Some("Start the web server so the link works.".to_string());
+        } else if site.parked {
+            note = Some("The site is parked, so the link shows the parked page.".to_string());
+        } else if public && !st.funnel && applied.approval_url.is_none() {
+            note = Some("Public links can take up to 10 minutes to start working.".to_string());
+        }
+        Ok(ShareResult {
+            url: Some(ts::url(&dns, port)),
+            approval_url: applied.approval_url,
+            note,
+        })
+    }
+
+    /// Make Tailscale match the shares in settings (after the web server starts).
+    pub fn ts_sync(&self) {
+        let shares: Vec<crate::tailscale::Share> = self
+            .settings()
+            .sites
+            .values()
+            .filter_map(|o| o.share.clone())
+            .collect();
+        if shares.is_empty() || crate::tailscale::cli().is_none() {
+            return;
+        }
+        if crate::tailscale::status().state != "running" {
+            return;
+        }
+        let current = crate::tailscale::current().unwrap_or_default();
+        for sh in shares {
+            let ok = current.get(&sh.port).is_some_and(|(target, funnel)| {
+                *target == crate::tailscale::target(sh.local_port) && *funnel == sh.public
+            });
+            if !ok {
+                if let Err(e) = crate::tailscale::publish(&sh) {
+                    self.emit(
+                        "log",
+                        json!({ "message": format!("Tailscale share on port {}: {e:#}", sh.port) }),
+                    );
+                }
+            }
+        }
     }
 }
 

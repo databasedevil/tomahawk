@@ -100,6 +100,10 @@ export const api = {
   botStop: (id) => call("bot_stop", { id }),
   botRestart: (id) => call("bot_restart", { id }),
 
+  // Tailscale
+  tailscale: () => call("tailscale_overview"),
+  siteShare: (site, mode) => call("site_share", { site, mode }),
+
   // TomaCraft
   tomacraftEnable: (on) => call("tomacraft_enable", { on }),
   craftServers: () => call("craft_servers"),

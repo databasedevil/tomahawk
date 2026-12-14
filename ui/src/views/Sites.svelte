@@ -21,6 +21,27 @@
   let showPass = $state(false);
   let dropAsk = $state("");
   let dropOpen = $state(false);
+  let ts = $state(null); // Tailscale status + shares
+  let share = $state(null); // { mode, url, approval, note, confirmPublic }
+
+  async function loadTs() {
+    ts = await api.tailscale().catch(() => null);
+  }
+  const shareOf = (name) => ts?.shares.find((x) => x.site === name);
+  async function setShare(mode) {
+    if (mode === "public" && !share.confirmPublic) {
+      share.confirmPublic = true;
+      return;
+    }
+    share.confirmPublic = false;
+    const r = await act("share", () => api.siteShare(editing.site.name, mode),
+      mode === "off" ? "Stopped sharing" : mode === "public" ? "Shared publicly" : "Shared on your tailnet").catch(() => null);
+    if (r) {
+      share = { mode, url: r.url, approval: r.approval_url, note: r.note, confirmPublic: false };
+      if (r.approval_url) share.mode = mode;
+    }
+    loadTs();
+  }
 
   async function loadErrors() {
     errors = await api.siteErrorCounts().catch(() => ({}));
@@ -66,6 +87,7 @@
   onMount(() => {
     gitSites.forEach((s) => loadGit(s.name));
     loadErrors();
+    loadTs();
     const t = setInterval(loadErrors, 15000);
     return () => clearInterval(t);
   });
@@ -123,6 +145,9 @@
     db = await api.siteDb(site.name).catch(() => null);
     showPass = false;
     dropOpen = false;
+    const sh = shareOf(site.name);
+    share = { mode: sh ? (sh.public ? "public" : "tailnet") : "off", url: sh?.url ?? null, approval: null, note: null, confirmPublic: false };
+    loadTs();
     dbEngine = app.settings.primary_db || "postgres";
   }
   async function saveSettings() {
@@ -185,6 +210,9 @@
             {#if site.parked}<span class="pill warn">Parked</span>{:else}<span class="pill">{site.framework}</span>{/if}
             {#if errors[site.name]}<button class="pill err" title="PHP fatal errors today" onclick={() => openLogs(site, "php")}>{errors[site.name]} PHP error{errors[site.name] === 1 ? "" : "s"} today</button>{/if}
             {#if site.https}<span class="pill ok" title="HTTPS"><Icon name="lock" size={11} /> HTTPS</span>{/if}
+            {#if shareOf(site.name)}{@const sh = shareOf(site.name)}
+              <button class="pill share" class:public={sh.public} title={sh.url ? `Open ${sh.url}` : "Shared through Tailscale"} onclick={() => sh.url && api.openUrl(sh.url)}>
+                <Icon name="globe" size={11} /> {sh.public ? "Public" : "Tailnet"}</button>{/if}
           </div>
           <button class="link" onclick={() => api.openUrl(site.url)}>{site.url} <Icon name="external" size={12} /></button>
           <span class="faint path mono selectable" title={site.docroot}>{site.docroot}</span>
@@ -294,6 +322,46 @@
       </label>
     {/if}
     <div class="dbbox">
+      <div class="row"><b>Share with Tailscale</b><span class="spacer"></span>
+        {#if ts?.status.state === "running"}<span class="faint small">{ts.status.dns_name}</span>{/if}</div>
+      {#if !ts}
+        <small class="faint">Checking Tailscale…</small>
+      {:else if ts.status.state === "not_installed"}
+        <small class="faint">Install the Tailscale app to open this site from your other devices, or give it a public link.</small>
+        <div class="row"><button class="btn sm" onclick={() => api.openUrl("https://tailscale.com/download/windows")}><Icon name="external" size={13} /> Get Tailscale</button></div>
+      {:else if ts.status.state !== "running"}
+        <small class="faint">{ts.status.state === "needs_login" ? "Sign in to Tailscale first." : ts.status.state === "stopped" ? "Tailscale is disconnected. Connect it from its taskbar icon." : ts.status.detail || "Tailscale isn't ready."}</small>
+        <div class="row">{#if ts.status.login_url}<button class="btn sm" onclick={() => api.openUrl(ts.status.login_url)}>Sign in</button>{/if}<button class="btn sm ghost" onclick={loadTs}>Check again</button></div>
+      {:else if share}
+        <div class="seg">
+          {#each [["off", "Off"], ["tailnet", "My tailnet"], ["public", "Public"]] as [m, label]}
+            <button class:active={share.mode === m} disabled={app.busy.share} onclick={() => share.mode !== m && setShare(m)}>{label}</button>
+          {/each}
+        </div>
+        {#if share.confirmPublic}
+          <div class="dropask">
+            <small><b>Anyone with the link</b> will be able to open this site from the internet, through Tailscale Funnel. Tomahawk's deny rules still apply, but check the site has nothing private in it.</small>
+            <div class="row"><button class="btn sm primary" onclick={() => setShare("public")}>Make it public</button>
+              <button class="btn sm ghost" onclick={() => (share.confirmPublic = false)}>Cancel</button></div>
+          </div>
+        {/if}
+        {#if share.approval}
+          <div class="dropask">
+            <small>Tailscale needs {share.mode === "public" ? "Funnel" : "HTTPS certificates"} turned on for your tailnet first. Open the link, approve it, then try again.</small>
+            <div class="row"><button class="btn sm" onclick={() => api.openUrl(share.approval)}><Icon name="external" size={13} /> Open Tailscale</button>
+              <button class="btn sm ghost" onclick={() => setShare(share.mode)}>Try again</button></div>
+          </div>
+        {:else if share.mode !== "off" && share.url}
+          <div class="row pw"><span class="mono dsn">{share.url}</span>
+            <button class="btn sm ghost" onclick={() => copy(share.url, "Link")}>Copy</button>
+            <button class="btn sm ghost" onclick={() => api.openUrl(share.url)}>Open</button></div>
+        {/if}
+        {#if share.note}<small class="warnish">{share.note}</small>{/if}
+        <small class="faint">{share.mode === "public" ? "Public through Funnel: anyone with the link can open it (Funnel allows three public sites at once)." : share.mode === "tailnet" ? "Only devices signed in to your tailnet can open it. PHP sees who's visiting as HTTP_TAILSCALE_USER_LOGIN." : "Open this site from your phone or laptop over Tailscale, or give it a public link."}
+          {#if share.mode !== "off"} Apps that store their own address (WordPress, Laravel's APP_URL) may send visitors back to .{app.settings.tld}.{/if}</small>
+      {/if}
+    </div>
+    <div class="dbbox">
       <b>Database</b>
       {#if db}
         <div class="creds selectable">
@@ -398,6 +466,10 @@
   .field { display: grid; gap: 4px; }
   .toggle-row { gap: 16px; font-size: 13px; }
   .pill.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); background: color-mix(in srgb, var(--err) 10%, transparent); cursor: pointer; }
+  .pill.share { cursor: pointer; color: #8fb8ff; border-color: color-mix(in srgb, #5b8def 40%, transparent); background: color-mix(in srgb, #5b8def 10%, transparent); }
+  .pill.share.public { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .warnish { color: var(--warn); }
+  .dbbox .seg { justify-self: start; }
   .dbbox { display: grid; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); }
   .creds { display: grid; grid-template-columns: 90px 1fr; gap: 6px 10px; font-size: 13px; align-items: center; }
   .pw { gap: 4px; min-width: 0; }

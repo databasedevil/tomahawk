@@ -30,6 +30,8 @@ pub struct Site {
     /// Parked: nothing is served and no code runs.
     pub parked: bool,
     pub url: String,
+    /// Shared through Tailscale.
+    pub share: Option<crate::tailscale::Share>,
 }
 
 /// True if `dir` or any folder directly inside it holds a .php file.
@@ -175,6 +177,7 @@ pub fn build(
         streaming: ov.streaming.unwrap_or(false),
         allow_dirs: ov.allow_dirs.clone(),
         parked: ov.parked,
+        share: ov.share.clone(),
         url,
     }
 }

@@ -21,6 +21,7 @@ pub mod settings;
 pub mod shims;
 pub mod sitedb;
 pub mod sites;
+pub mod tailscale;
 pub mod tls;
 pub mod util;
 

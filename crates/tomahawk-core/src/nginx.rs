@@ -142,6 +142,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
                     input.settings,
                     &site.domain,
                     tls.as_ref().map(|(c, k)| (c.as_path(), k.as_path())),
+                    site.share.as_ref().map(|x| x.local_port),
                 ),
             )?;
             stats.written += 1;
@@ -180,6 +181,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
                     .map(|d| (d, default_upstream.as_deref())),
                 markers: read_markers(&previous),
                 logs: Some(layout),
+                share_port: site.share.as_ref().map(|x| x.local_port),
             },
         );
         std::fs::write(path, conf)?;
@@ -209,6 +211,7 @@ pub fn write_all(input: &NginxInput) -> Result<WriteStats> {
                 shared: None,
                 markers: vec![],
                 logs: Some(layout),
+                share_port: None,
             },
         );
         std::fs::write(
@@ -325,6 +328,8 @@ pub struct SiteSpec<'a> {
     pub markers: Vec<String>,
     /// Write per-site logs under this layout's logs\sites folder.
     pub logs: Option<&'a Layout>,
+    /// Also serve the site on 127.0.0.1:<port> for Tailscale's HTTPS proxy.
+    pub share_port: Option<u16>,
 }
 
 /// Marker lines a user added to a generated file, so regenerating keeps them.
@@ -688,6 +693,26 @@ pub fn site_conf(s: &Settings, site: &SiteSpec) -> String {
         "    location = /robots.txt  {{ access_log off; log_not_found off; }}"
     );
     let _ = writeln!(c, "}}");
+    if let Some(lp) = site.share_port {
+        // Same site again, privately, for Tailscale: it terminates HTTPS on this PC's tailnet
+        // name and forwards here, so the app is told the request is HTTPS. Only this server
+        // listens on the port, so the browser's host name doesn't matter.
+        let marker = format!("    server_name {names};\n");
+        let body = c[c
+            .rfind(&marker)
+            .map(|i| i + marker.len())
+            .unwrap_or(c.len())..]
+            .replace(
+                "fastcgi_param HTTPS $https if_not_empty;",
+                "fastcgi_param HTTPS on;",
+            );
+        let _ = writeln!(c, "\n# Shared through Tailscale.");
+        let _ = writeln!(c, "server {{");
+        let _ = writeln!(c, "    listen 127.0.0.1:{lp};");
+        let _ = writeln!(c, "    server_name {names};");
+        let _ = writeln!(c, "    absolute_redirect off;");
+        c.push_str(&body);
+    }
     c
 }
 
@@ -806,7 +831,12 @@ pub fn detect_streaming(docroot: &Path) -> bool {
 }
 
 /// A parked site: no files, no PHP, no rewrites. Every request gets a 503 page.
-pub fn parked_conf(s: &Settings, domain: &str, tls: Option<(&Path, &Path)>) -> String {
+pub fn parked_conf(
+    s: &Settings,
+    domain: &str,
+    tls: Option<(&Path, &Path)>,
+    share_port: Option<u16>,
+) -> String {
     let mut c = String::new();
     let _ = writeln!(
         c,
@@ -835,6 +865,9 @@ pub fn parked_conf(s: &Settings, domain: &str, tls: Option<(&Path, &Path)>) -> S
             slash(key)
         );
         block(format!("{} ssl", s.https_port), &extra);
+    }
+    if let Some(lp) = share_port {
+        block(format!("127.0.0.1:{lp}"), "");
     }
     c
 }
@@ -898,6 +931,7 @@ mod tests {
             shared: None,
             markers: vec![],
             logs: None,
+            share_port: None,
         }
     }
 
@@ -1024,10 +1058,32 @@ mod tests {
             &s,
             "old.test",
             Some((Path::new("/c.crt"), Path::new("/c.key"))),
+            None,
         );
         assert!(!c.contains("root ") && !c.contains("fastcgi") && !c.contains("rewrite"));
         assert_eq!(c.matches("return 503").count(), 2);
         assert!(c.contains("listen 443 ssl;"));
+        let shared = parked_conf(&s, "old.test", None, Some(18443));
+        assert!(shared.contains("listen 127.0.0.1:18443;"));
+        assert_eq!(shared.matches("return 503").count(), 2);
+    }
+
+    #[test]
+    fn shared_site_gets_a_private_https_listener() {
+        let s = Settings::defaults_for(Path::new("/t"));
+        let root = Path::new("/www/shop/public");
+        let mut sp = spec("shop.test", root);
+        sp.tls = Some((Path::new("/c.crt"), Path::new("/c.key")));
+        sp.share_port = Some(18444);
+        let c = site_conf(&s, &sp);
+        let (main, shared) = c.split_once("# Shared through Tailscale.").unwrap();
+        assert!(main.contains("fastcgi_param HTTPS $https if_not_empty;"));
+        assert!(shared.contains("listen 127.0.0.1:18444;"));
+        assert!(shared.contains("absolute_redirect off;"));
+        assert!(shared.contains("fastcgi_param HTTPS on;"));
+        assert!(!shared.contains("ssl_certificate"));
+        assert_eq!(shared.matches("server {").count(), 1);
+        assert!(shared.trim_end().ends_with('}'));
     }
 
     #[test]

@@ -22,6 +22,7 @@ downloaded on demand from their official sources.
 | **Admin tools** | Adminer (all three databases) and phpMyAdmin (MariaDB/MySQL), both off by default. |
 | **Command line** | “Open terminal” in any site with its PHP, Node, Composer and Git first on PATH. Optionally adds `php`, `composer`, `node`, `npm` to your user PATH. |
 | **Tray** | Closing the window keeps Tomahawk and your services running in the tray. |
+| **Tailscale sharing** | Open a site from your other devices at this PC's Tailscale name over HTTPS, or give it a public link with Funnel. |
 | **TomaCraft** | Optional: Minecraft servers (Java and Bedrock) with backups, a Modrinth browser, a player panel and a Discord relay. |
 
 ## TomaCord: Discord bots
@@ -91,6 +92,23 @@ sends only `.test` lookups to it (through a Name Resolution Policy rule, added w
 prompt), and every `*.test` name then points at this computer with no more prompts. Other names are
 unaffected. **Use hosts file** switches back. The name server runs inside Tomahawk, so keep it running
 (it lives in the tray) for `.test` names to resolve.
+
+## Sharing sites with Tailscale
+
+If the Tailscale app is installed and signed in, a site's settings (Sites → ⚙) have **Share with Tailscale**:
+
+- **My tailnet**: the site opens at `https://<this-pc>.<tailnet>.ts.net/` (or `:8443`, `:10000`, `:9443`…) from
+  any device signed in to your tailnet, with a real certificate from Tailscale. PHP sees who is visiting as
+  `HTTP_TAILSCALE_USER_LOGIN` / `HTTP_TAILSCALE_USER_NAME`.
+- **Public**: the same address on the internet, through Tailscale Funnel (ports 443, 8443 and 10000, so three
+  public sites at a time). New public names can take up to 10 minutes to resolve.
+
+The first time, Tailscale may ask for HTTPS certificates (and, for public links, Funnel) to be turned on for your
+tailnet; Tomahawk shows the link to approve it. Behind the scenes Tomahawk runs `tailscale serve` / `tailscale funnel`
+for the site's port and adds a private Nginx listener on `127.0.0.1:18443+` for that site, which tells PHP the
+request is HTTPS. Only the ports Tomahawk uses are changed; your other Serve settings stay. Shares are restored
+when the web server starts and listed under **Settings → Tailscale**. Apps that store their own address
+(WordPress's site URL, Laravel's `APP_URL`) may redirect visitors back to the `.test` name.
 
 ## Per-site databases and logs
 
