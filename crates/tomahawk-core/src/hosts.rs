@@ -90,6 +90,17 @@ pub fn sync(domains: &[String], scratch_dir: &Path) -> Result<bool> {
     }
 }
 
+/// Called in the elevated helper when the built-in name server takes over: drop
+/// Tomahawk's block (the name server answers for those names now).
+pub fn remove_block() -> Result<()> {
+    let current = std::fs::read_to_string(hosts_path()).unwrap_or_default();
+    let wanted = render(&current, &[]);
+    if wanted != current {
+        std::fs::write(hosts_path(), wanted)?;
+    }
+    Ok(())
+}
+
 /// Called in the elevated child process: copy the staged file over the hosts file.
 pub fn apply_staged(staged: &Path) -> Result<()> {
     let text = std::fs::read_to_string(staged)?;
@@ -134,18 +145,12 @@ fn elevate_apply(staged: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()?;
-        let ps = format!(
-            "$p = Start-Process -FilePath '{}' -ArgumentList '--apply-hosts','\"{}\"' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-            exe.display().to_string().replace('\'', "''"),
-            staged.display().to_string().replace('\'', "''"),
-        );
-        crate::util::run_capture(crate::util::command("powershell").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &ps,
-        ]))
-        .context("administrator permission is needed to update the hosts file")?;
+        let staged = staged.display().to_string();
+        let code = crate::util::run_elevated(&exe, &["--apply-hosts", &staged])
+            .context("administrator permission is needed to update the hosts file")?;
+        if code != 0 {
+            anyhow::bail!("updating the hosts file failed (code {code})");
+        }
         Ok(())
     }
     #[cfg(not(windows))]

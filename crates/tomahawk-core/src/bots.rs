@@ -20,7 +20,35 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-pub const RUNTIME_JS: &str = include_str!("../tomacord/runtime.js");
+/// The TomaCord runtime ships as a plain file installed next to tomahawk.exe
+/// (`tomacord\runtime.js`), not inside the program.
+pub fn runtime_source() -> Result<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("TOMAHAWK_TOMACORD_RUNTIME") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir.join("tomacord").join("runtime.js"));
+        candidates.push(dir.join("resources").join("tomacord").join("runtime.js"));
+    }
+    // Development builds run from the source tree.
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tomacord")
+            .join("runtime.js"),
+    );
+    candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the TomaCord runtime (tomacord\\runtime.js) is missing; reinstall Tomahawk"
+            )
+        })
+}
 pub const DISCORD_JS_VERSION: &str = "^14.28.1";
 const API: &str = "https://discord.com/api/v10";
 /// Exit code the runtime uses for problems a restart won't fix (bad token, missing intents).
@@ -686,7 +714,7 @@ pub fn log_line(layout: &Layout, id: &str, line: &str) {
 pub fn ensure_runtime(layout: &Layout, node_dir: &Path, log_id: &str) -> Result<PathBuf> {
     let dir = runtime_dir(layout);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("runtime.js"), RUNTIME_JS)?;
+    std::fs::write(dir.join("runtime.js"), runtime_source()?)?;
     let pkg = serde_json::json!({
         "name": "tomacord-runtime", "private": true,
         "dependencies": { "discord.js": DISCORD_JS_VERSION }

@@ -135,6 +135,86 @@ pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|e| e.into_path())
 }
 
+/// Quote one argument for a Windows command line (the rules CommandLineToArgvW reads).
+pub fn win_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+/// Run a program with administrator rights and wait for it: Windows shows its usual UAC
+/// prompt. Returns the program's exit code. Uses ShellExecuteEx ("runas") directly, with no
+/// script host in between.
+#[cfg(windows)]
+pub fn run_elevated(exe: &Path, args: &[&str]) -> anyhow::Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let wide = |s: &std::ffi::OsStr| {
+        s.encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let verb = wide(std::ffi::OsStr::new("runas"));
+    let file = wide(exe.as_os_str());
+    let params: String = args
+        .iter()
+        .map(|a| win_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = wide(std::ffi::OsStr::new(&params));
+    // SAFETY: SHELLEXECUTEINFOW is plain data; every pointer set below outlives the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    // SAFETY: info is fully initialised above.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        anyhow::bail!("administrator permission wasn't given");
+    }
+    if info.hProcess.is_null() {
+        anyhow::bail!("Windows didn't start the elevated step");
+    }
+    let mut code: u32 = 1;
+    // SAFETY: hProcess is a valid process handle owned by us until CloseHandle.
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+    }
+    Ok(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +223,21 @@ mod tests {
     fn versions_compare_numerically() {
         assert_eq!(cmp_versions("8.10.0", "8.9.3"), std::cmp::Ordering::Greater);
         assert_eq!(cmp_versions("1.30.9", "1.30.9"), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn windows_arguments_are_quoted() {
+        assert_eq!(win_quote("enable"), "enable");
+        assert_eq!(
+            win_quote(r"C:\Tomahawk\tmp\hosts.tomahawk"),
+            r"C:\Tomahawk\tmp\hosts.tomahawk"
+        );
+        assert_eq!(
+            win_quote(r"C:\Users\Jo Smith\tmp\"),
+            r#""C:\Users\Jo Smith\tmp\\""#
+        );
+        assert_eq!(win_quote(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(win_quote(""), r#""""#);
     }
 
     #[test]

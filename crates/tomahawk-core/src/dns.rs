@@ -115,29 +115,6 @@ impl DnsServer {
     }
 }
 
-/// True if Windows sends `.tld` lookups to Tomahawk.
-pub fn rule_installed(tld: &str) -> bool {
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' -and $_.Namespace -contains '.{tld}' }} | Measure-Object | Select-Object -ExpandProperty Count"
-        );
-        crate::util::run_capture(crate::util::command("powershell").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ]))
-        .map(|out| out.trim() != "0" && !out.trim().is_empty())
-        .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = tld;
-        false
-    }
-}
-
 fn valid_tld(tld: &str) -> Result<()> {
     if tld.is_empty() || !tld.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("invalid domain suffix");
@@ -145,48 +122,20 @@ fn valid_tld(tld: &str) -> Result<()> {
     Ok(())
 }
 
-/// Add (or remove) the NRPT rule, and remove Tomahawk's hosts-file block when adding.
-/// Runs one elevated PowerShell (one administrator prompt).
+/// Add (or remove) the rule that sends `.tld` lookups to Tomahawk. Tomahawk runs itself
+/// elevated for this one step (`tomahawk.exe --dns-rule enable|disable <tld>`), so Windows
+/// shows a single administrator prompt.
 pub fn set_rule(tld: &str, enable: bool) -> Result<()> {
     valid_tld(tld)?;
     #[cfg(windows)]
     {
-        let hosts = crate::hosts::hosts_path()
-            .display()
-            .to_string()
-            .replace('\'', "''");
-        let inner = if enable {
-            format!(
-                "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' }} | Remove-DnsClientNrptRule -Force; \
-                 Add-DnsClientNrptRule -Namespace '.{tld}' -NameServers '127.0.0.1' -Comment '{RULE_COMMENT}'; \
-                 $h = '{hosts}'; $t = Get-Content -Raw -LiteralPath $h; \
-                 $t = [regex]::Replace($t, '(?s)\\r?\\n?# >>> Tomahawk.*?# <<< Tomahawk\\r?\\n?', \"`r`n\"); \
-                 Set-Content -LiteralPath $h -Value $t.TrimEnd() -NoNewline; Add-Content -LiteralPath $h -Value ''; \
-                 Clear-DnsClientCache"
-            )
-        } else {
-            format!("Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' }} | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache")
-        };
-        // The inner script runs in an elevated PowerShell; pass it base64-encoded so no quoting can break.
-        let utf16: Vec<u8> = inner.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let encoded = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(utf16)
-        };
-        let outer = format!(
-            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','{encoded}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
-        );
-        crate::util::run_capture(crate::util::command("powershell").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &outer,
-        ]))
-        .context("administrator permission is needed to change how Windows looks up .test names")?;
-        if enable != rule_installed(tld) {
-            bail!(
-                "Windows didn't apply the change (the administrator prompt may have been declined)"
-            );
+        let exe = std::env::current_exe()?;
+        let mode = if enable { "enable" } else { "disable" };
+        let code = crate::util::run_elevated(&exe, &["--dns-rule", mode, tld]).context(
+            "administrator permission is needed to change how Windows looks up .test names",
+        )?;
+        if code != 0 {
+            bail!("Windows didn't apply the change (code {code})");
         }
         Ok(())
     }
@@ -195,6 +144,39 @@ pub fn set_rule(tld: &str, enable: bool) -> Result<()> {
         let _ = enable;
         bail!("the built-in name server is only available on Windows")
     }
+}
+
+/// Runs in the elevated helper: change the Name Resolution Policy Table rule, drop the
+/// hosts-file block when the name server takes over, then flush the DNS cache.
+/// The rule is changed with Windows' own DnsClient commands; the script is plain text and
+/// only ever contains the checked suffix.
+pub fn apply_rule(tld: &str, enable: bool) -> Result<()> {
+    valid_tld(tld)?;
+    let remove = format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' }} | Remove-DnsClientNrptRule -Force"
+    );
+    let script = if enable {
+        format!(
+            "{remove}; Add-DnsClientNrptRule -Namespace '.{tld}' -NameServers '127.0.0.1' -Comment '{RULE_COMMENT}'; \
+             if (@(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' }}).Count -gt 0) {{ exit 0 }} else {{ exit 3 }}"
+        )
+    } else {
+        format!(
+            "{remove}; if (@(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{RULE_COMMENT}' }}).Count -eq 0) {{ exit 0 }} else {{ exit 3 }}"
+        )
+    };
+    let status = crate::util::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .context("running the DnsClient commands")?;
+    if !status.success() {
+        bail!("Windows didn't apply the rule");
+    }
+    if enable {
+        crate::hosts::remove_block()?;
+    }
+    let _ = crate::util::command("ipconfig").arg("/flushdns").output();
+    Ok(())
 }
 
 /// Ask the operating system to resolve a name under the TLD (what browsers will see).

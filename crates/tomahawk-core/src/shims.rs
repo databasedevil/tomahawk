@@ -146,28 +146,114 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Add or remove `bin\shims` on the user's PATH (HKCU\Environment).
+/// The user's PATH with `dir` added at the front (or removed), keeping everything else.
+pub fn edit_path(current: &str, dir: &str, enable: bool) -> String {
+    let mut parts: Vec<&str> = current
+        .split(';')
+        .filter(|p| {
+            !p.is_empty()
+                && !p
+                    .trim_end_matches('\\')
+                    .eq_ignore_ascii_case(dir.trim_end_matches('\\'))
+        })
+        .collect();
+    if enable {
+        parts.insert(0, dir);
+    }
+    parts.join(";")
+}
+
+/// Add or remove `bin\shims` on the user's PATH (HKCU\Environment), then tell running
+/// programs the environment changed (new terminals pick it up).
 pub fn set_path_integration(layout: &Layout, enable: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let shims = layout.shims().display().to_string().replace('\'', "''");
-        let script = format!(
-            "$p = [Environment]::GetEnvironmentVariable('Path','User'); if (-not $p) {{ $p = '' }}; \
-             $parts = $p.Split(';') | Where-Object {{ $_ -and $_ -ne '{shims}' }}; \
-             {add} [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')",
-            add = if enable { format!("$parts = @('{shims}') + $parts;") } else { String::new() }
-        );
-        crate::util::run_capture(crate::util::command("powershell").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ]))?;
+        use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+        use winreg::{RegKey, RegValue};
+        let env = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+            .context("opening your user environment settings")?;
+        let (current, vtype) = match env.get_raw_value("Path") {
+            Ok(v) => {
+                let units: Vec<u16> = v
+                    .bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|u| *u != 0)
+                    .collect();
+                (String::from_utf16_lossy(&units), v.vtype)
+            }
+            Err(_) => (String::new(), RegType::REG_EXPAND_SZ),
+        };
+        let shims = layout.shims().display().to_string();
+        let wanted = edit_path(&current, &shims, enable);
+        if wanted != current {
+            let bytes: Vec<u8> = wanted
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            let vtype = match vtype {
+                RegType::REG_SZ => RegType::REG_SZ,
+                _ => RegType::REG_EXPAND_SZ,
+            };
+            env.set_raw_value(
+                "Path",
+                &RegValue {
+                    bytes: bytes.into(),
+                    vtype,
+                },
+            )
+            .context("saving your PATH")?;
+            broadcast_environment_change();
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
         let _ = (layout, enable);
         anyhow::bail!("PATH integration is only supported on Windows")
+    }
+}
+
+#[cfg(windows)]
+fn broadcast_environment_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let name: Vec<u16> = "Environment"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut result = 0usize;
+    // SAFETY: a standard broadcast; `name` lives until the call returns.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            name.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut result,
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::edit_path;
+    #[test]
+    fn path_edits_keep_other_entries() {
+        let p = r"C:\Tools;C:\Tomahawk\bin\shims\;%USERPROFILE%\bin";
+        assert_eq!(
+            edit_path(p, r"C:\Tomahawk\bin\shims", true),
+            r"C:\Tomahawk\bin\shims;C:\Tools;%USERPROFILE%\bin"
+        );
+        assert_eq!(
+            edit_path(p, r"C:\Tomahawk\bin\shims", false),
+            r"C:\Tools;%USERPROFILE%\bin"
+        );
+        assert_eq!(edit_path("", r"C:\x", true), r"C:\x");
     }
 }
