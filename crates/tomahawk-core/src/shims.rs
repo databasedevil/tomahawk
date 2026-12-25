@@ -168,6 +168,7 @@ pub fn edit_path(current: &str, dir: &str, enable: bool) -> String {
 pub fn set_path_integration(layout: &Layout, enable: bool) -> Result<()> {
     #[cfg(windows)]
     {
+        use anyhow::Context as _;
         use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
         use winreg::{RegKey, RegValue};
         let env = RegKey::predef(HKEY_CURRENT_USER)
